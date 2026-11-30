@@ -45,7 +45,7 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1000.0, 650.0])
         .with_min_inner_size([880.0, 600.0])
-        .with_title("interlace")
+        .with_title(ui::APP_TITLE)
         // Files can be dropped onto the window to open them or embed tracks.
         .with_drag_and_drop(true);
     // Window/taskbar icon. Embedded at compile time; ignored if it won't decode.

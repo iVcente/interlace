@@ -238,7 +238,13 @@ pub struct InterlaceApp {
     pub(crate) drop_area: egui::Rect,
     /// Files being probed on a worker thread (`load`); `None` when idle.
     pub(crate) loading: Option<load::Loading>,
+    /// The window title last sent to the viewport, so a new one is sent only
+    /// when the file changes rather than every frame.
+    window_title: String,
 }
+
+/// The window title with no file open; `main.rs` starts the window with it.
+pub const APP_TITLE: &str = "interlace";
 
 impl InterlaceApp {
     /// The app as eframe starts it: Midnight theme and fonts installed, saved
@@ -290,6 +296,33 @@ impl InterlaceApp {
             toast: None,
             drop_area: egui::Rect::NOTHING,
             loading: None,
+            window_title: APP_TITLE.into(),
+        }
+    }
+
+    /// The window title for this session: "interlace · <file>" naming the open
+    /// video (input 0, which the output's chapters and metadata come from), so
+    /// windows and taskbar entries tell sessions apart.
+    fn title(&self) -> String {
+        let name = self
+            .project
+            .as_ref()
+            .and_then(|p| p.inputs.first())
+            .and_then(|input| input.path.file_name())
+            .map(|name| name.to_string_lossy());
+        match name {
+            Some(name) => format!("{APP_TITLE} · {name}"),
+            None => APP_TITLE.into(),
+        }
+    }
+
+    /// Keep the window title in step with the open file. Sent only on a change,
+    /// since each viewport command reaches the OS window.
+    fn sync_title(&mut self, ctx: &egui::Context) {
+        let title = self.title();
+        if title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
         }
     }
 
@@ -702,6 +735,7 @@ impl InterlaceApp {
         cues::poll(ui.ctx(), self);
         tune::poll(ui.ctx(), self);
         self.update_preview_picks();
+        self.sync_title(ui.ctx());
 
         // Files dropped onto the window this frame. Entries without a path (web
         // drops carrying only bytes) and folders have nothing for ffprobe to read.
@@ -1311,6 +1345,16 @@ mod tests {
             output: PathBuf::from("movie.remux.mkv"),
             duration_secs: Some(120.0),
         }
+    }
+
+    /// The title names the open video, and goes back to plain "interlace"
+    /// when the session closes.
+    #[test]
+    fn title_names_the_open_file() {
+        let mut app = InterlaceApp::empty();
+        assert_eq!(app.title(), "interlace");
+        app.project = Some(demo_project());
+        assert_eq!(app.title(), "interlace · movie.mkv");
     }
 
     fn app_with_demo() -> InterlaceApp {
