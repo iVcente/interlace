@@ -201,9 +201,14 @@ pub fn open_in_default_app(path: &std::path::Path) -> Result<(), String> {
 
 /// Open Explorer on `path`'s folder with the file selected. Fire-and-forget,
 /// like [`open_in_default_app`].
+///
+/// Explorer only selects an absolute path with backslashes; anything else (say
+/// `demo/media\x.mkv`, from a file given relative on the command line) makes it
+/// open the user's default folder instead, so the path is made absolute first.
 #[cfg(windows)]
 pub fn show_in_folder(path: &std::path::Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+    let path = &std::path::absolute(path).map_err(|e| format!("could not resolve {}: {e}", path.display()))?;
     // `/select,<path>` must reach Explorer as one argument, unquoted after the
     // comma; Rust's own quoting would wrap the whole thing and break it.
     Command::new("explorer")
