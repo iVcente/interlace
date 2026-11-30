@@ -76,6 +76,21 @@ pub struct Source {
     /// The source stream's measured bitrate in kbps, if ffprobe reported one.
     /// Used by `Bitrate::Auto` to follow the source; `None` when unknown.
     pub bitrate_kbps: Option<u32>,
+    /// An audio stream's sample rate and channels, as probed. Display only
+    /// (STREAM DETAILS); `None` for other kinds and for hand-built sources.
+    pub audio: Option<AudioFormat>,
+}
+
+/// What ffprobe reports about an audio stream's samples. Each part is optional
+/// because ffprobe leaves out what a codec doesn't declare.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AudioFormat {
+    /// Samples per second, e.g. 48000.
+    pub sample_rate_hz: Option<u32>,
+    /// The number of channels, e.g. 6.
+    pub channels: Option<u32>,
+    /// ffmpeg's layout name, e.g. "5.1(side)" or "stereo".
+    pub layout: Option<String>,
 }
 
 /// The standard audio bitrate ladder (kbps), ascending. Shared by the inspector's
@@ -281,6 +296,7 @@ mod tests {
                 kind: Kind::Audio,
                 codec: "aac".into(),
                 bitrate_kbps: None,
+                audio: None,
             },
             Meta::default(),
             Encode::Copy,

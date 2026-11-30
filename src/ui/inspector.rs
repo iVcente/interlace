@@ -611,28 +611,36 @@ fn bitrate_combo(ui: &mut Ui, streams: &mut [&mut OutStream], width: f32) {
 
 /// The channel-layout combo over `streams`: their shared layout, or "mixed".
 /// Disabled while every stream is a copy; a pick applies to the converting ones.
+/// Keeping the source's layout shows that layout ("5.1") when the selected
+/// streams share one, so choosing whether to downmix doesn't mean looking it up
+/// in STREAM DETAILS; its list row reads "source (5.1)". The closed combo has
+/// no room for the longer form in the narrow inspector.
 fn channels_combo(ui: &mut Ui, streams: &mut [&mut OutStream], width: f32) {
     let converting = streams.iter().any(|s| s.converted());
     let current = common(streams.iter().filter(|s| s.converted()).map(|s| match &s.encode {
         Encode::Audio { channels, .. } => *channels,
         Encode::Copy => None,
     }));
+    let layout = common(streams.iter().map(|s| s.source.audio.as_ref().and_then(short_layout))).flatten();
+    let kept = layout.clone().unwrap_or_else(|| "source".to_owned());
+    let row = |value: Option<u32>, text: &str| match (value, &layout) {
+        (None, Some(l)) => format!("source ({l})"),
+        _ => text.to_owned(),
+    };
     let text = match current {
-        _ if !converting => "source",
-        Some(c) => CHANNELS
-            .iter()
-            .find(|(v, _)| *v == c)
-            .map(|(_, label)| *label)
-            .unwrap_or("source"),
-        None => "mixed",
+        _ if !converting => kept,
+        Some(None) => kept,
+        Some(c) => CHANNELS.iter().find(|(v, _)| *v == c).map_or(kept, |(_, l)| (*l).to_owned()),
+        None => "mixed".to_owned(),
     };
     ui.add_enabled_ui(converting, |ui| {
         egui::ComboBox::from_id_salt("channels")
             .selected_text(text)
             .width(width)
+            .truncate()
             .show_ui(ui, |ui| {
-                for (value, label) in CHANNELS {
-                    if widgets::option_row(ui, label, current == Some(value)).clicked() {
+                for (value, text) in CHANNELS {
+                    if widgets::option_row(ui, &row(value, text), current == Some(value)).clicked() {
                         for s in streams.iter_mut() {
                             if let Encode::Audio { channels, .. } = &mut s.encode {
                                 *channels = value;
@@ -642,6 +650,18 @@ fn channels_combo(ui: &mut Ui, streams: &mut [&mut OutStream], width: f32) {
                 }
             });
     });
+}
+
+/// A layout short enough for the narrow inspector's Channels combo: a numbered
+/// layout minus any "(side)"-style variant, so "5.1(side)" reads "5.1"; a named
+/// one ("stereo", "mono", "6 channels") reads as its count, "2 ch", short
+/// enough for the combo and its "source (…)" row. `None` when ffprobe knew neither.
+fn short_layout(audio: &crate::model::AudioFormat) -> Option<String> {
+    let numbered = audio.layout.as_deref().filter(|l| l.starts_with(|c: char| c.is_ascii_digit()) && !l.ends_with("channels"));
+    match numbered {
+        Some(l) => Some(l.split('(').next().unwrap_or(l).to_owned()),
+        None => audio.channels.map(|n| format!("{n} ch")),
+    }
 }
 
 /// Switch a stream's encode to `codec` ("copy" reverts to stream-copy),
@@ -727,6 +747,14 @@ fn details_section(ui: &mut Ui, project: &Project, idx: usize) {
     if let Some(kbps) = s.source.bitrate_kbps {
         rows.push(("Bitrate", format!("{kbps} kb/s")));
     }
+    if let Some(audio) = &s.source.audio {
+        if let Some(hz) = audio.sample_rate_hz {
+            rows.push(("Sample rate", format_sample_rate(hz)));
+        }
+        if let Some(channels) = format_channels(audio) {
+            rows.push(("Channels", channels));
+        }
+    }
     if let Some(d) = project.duration_secs {
         let t = d.round() as u64;
         rows.push(("Duration", format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)));
@@ -750,6 +778,33 @@ fn details_section(ui: &mut Ui, project: &Project, idx: usize) {
                 ui.end_row();
             }
         });
+}
+
+/// A sample rate in kHz, trimmed of trailing zeros: 48000 reads "48 kHz",
+/// 44100 "44.1 kHz", 22050 "22.05 kHz".
+fn format_sample_rate(hz: u32) -> String {
+    let khz = format!("{:.3}", hz as f64 / 1000.0);
+    format!("{} kHz", khz.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// The channel layout and count, e.g. "5.1 (side) · 6 ch" or "Stereo · 2 ch",
+/// or `None` when ffprobe knew neither. The count stays even when the layout
+/// implies it, so streams read alike side by side. ffmpeg names an undeclared
+/// layout "6 channels", which would only repeat the count, so that reads "6 ch".
+fn format_channels(audio: &crate::model::AudioFormat) -> Option<String> {
+    let layout = audio.layout.as_deref().filter(|l| !l.ends_with("channels")).map(|l| {
+        let l = l.replace('(', " (");
+        let mut chars = l.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().chain(chars).collect::<String>(),
+            None => l,
+        }
+    });
+    let count = audio.channels.map(|n| format!("{n} ch"));
+    match (layout, count) {
+        (Some(l), Some(c)) => Some(format!("{l} · {c}")),
+        (one, other) => one.or(other),
+    }
 }
 
 /// The pinned footer, laid out bottom-up: Extract and Remove/Restore side by
@@ -857,5 +912,38 @@ mod tests {
     fn language_label_names_known_codes_only() {
         assert_eq!(language_label("eng"), "eng — English");
         assert_eq!(language_label("xyz"), "xyz");
+    }
+
+    #[test]
+    fn sample_rates_read_in_khz() {
+        assert_eq!(format_sample_rate(48000), "48 kHz");
+        assert_eq!(format_sample_rate(44100), "44.1 kHz");
+        assert_eq!(format_sample_rate(22050), "22.05 kHz");
+    }
+
+    #[test]
+    fn channels_name_the_layout_and_count() {
+        use crate::model::AudioFormat;
+        let fmt = |layout: Option<&str>, channels| {
+            format_channels(&AudioFormat { sample_rate_hz: None, channels, layout: layout.map(Into::into) })
+        };
+        assert_eq!(fmt(Some("5.1(side)"), Some(6)).as_deref(), Some("5.1 (side) · 6 ch"));
+        assert_eq!(fmt(Some("stereo"), Some(2)).as_deref(), Some("Stereo · 2 ch"));
+        assert_eq!(fmt(Some("6 channels"), Some(6)).as_deref(), Some("6 ch"));
+        assert_eq!(fmt(None, Some(1)).as_deref(), Some("1 ch"));
+        assert_eq!(fmt(None, None), None);
+    }
+
+    #[test]
+    fn short_layouts_fit_the_channels_combo() {
+        use crate::model::AudioFormat;
+        let short = |layout: Option<&str>, channels| {
+            short_layout(&AudioFormat { sample_rate_hz: None, channels, layout: layout.map(Into::into) })
+        };
+        assert_eq!(short(Some("5.1(side)"), Some(6)).as_deref(), Some("5.1"));
+        assert_eq!(short(Some("stereo"), Some(2)).as_deref(), Some("2 ch"));
+        assert_eq!(short(Some("stereo"), None), None);
+        assert_eq!(short(Some("6 channels"), Some(6)).as_deref(), Some("6 ch"));
+        assert_eq!(short(None, None), None);
     }
 }

@@ -194,7 +194,7 @@ mod tests {
 
     fn stream(index: usize, kind: Kind, default: bool) -> OutStream {
         OutStream::new(
-            Source { input: 0, index, kind, codec: "x".into(), bitrate_kbps: None },
+            Source { input: 0, index, kind, codec: "x".into(), bitrate_kbps: None, audio: None },
             Meta { default, ..Default::default() },
             Encode::Copy,
         )

@@ -373,6 +373,7 @@ mod tests {
             kind,
             codec: codec.into(),
             bitrate_kbps: None,
+            audio: None,
         }
     }
 

@@ -1287,7 +1287,7 @@ mod tests {
     fn demo_project() -> Project {
         let mk = |input, index, kind, codec: &str, meta| {
             OutStream::new(
-                Source { input, index, kind, codec: codec.into(), bitrate_kbps: None },
+                Source { input, index, kind, codec: codec.into(), bitrate_kbps: None, audio: None },
                 meta,
                 Encode::Copy,
             )
@@ -1487,7 +1487,7 @@ mod tests {
             let p = app.project.as_mut().unwrap();
             p.inputs.push(Input::new(PathBuf::from("subs.srt")));
             let mut embedded = OutStream::new(
-                Source { input: 1, index: 0, kind: Kind::Subtitle, codec: "subrip".into(), bitrate_kbps: None },
+                Source { input: 1, index: 0, kind: Kind::Subtitle, codec: "subrip".into(), bitrate_kbps: None, audio: None },
                 Meta { language: Some("eng".into()), ..Default::default() },
                 Encode::Copy,
             );
@@ -1513,7 +1513,7 @@ mod tests {
             let p = app.project.as_mut().unwrap();
             p.inputs.push(Input::new(PathBuf::from("commentary.flac")));
             let mut embedded = OutStream::new(
-                Source { input: 1, index: 0, kind: Kind::Audio, codec: "flac".into(), bitrate_kbps: None },
+                Source { input: 1, index: 0, kind: Kind::Audio, codec: "flac".into(), bitrate_kbps: None, audio: None },
                 Meta::default(),
                 Encode::Copy,
             );
@@ -1577,7 +1577,7 @@ mod tests {
         let mut app = app_with_demo();
         // Append an attachment and select it; extracting it isn't supported.
         let attach = OutStream::new(
-            Source { input: 0, index: 9, kind: Kind::Attachment, codec: "ttf".into(), bitrate_kbps: None },
+            Source { input: 0, index: 9, kind: Kind::Attachment, codec: "ttf".into(), bitrate_kbps: None, audio: None },
             Meta::default(),
             Encode::Copy,
         );
@@ -2017,7 +2017,7 @@ mod tests {
         let p = app.project.as_mut().unwrap();
         p.inputs.push(Input::new(PathBuf::from("subs.srt")));
         let mut embedded = OutStream::new(
-            Source { input: 1, index: 0, kind: Kind::Subtitle, codec: "subrip".into(), bitrate_kbps: None },
+            Source { input: 1, index: 0, kind: Kind::Subtitle, codec: "subrip".into(), bitrate_kbps: None, audio: None },
             Meta::default(),
             Encode::Copy,
         );

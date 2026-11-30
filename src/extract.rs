@@ -33,6 +33,7 @@ impl Project {
                 kind: s.source.kind,
                 codec: s.source.codec.clone(),
                 bitrate_kbps: s.source.bitrate_kbps,
+                audio: s.source.audio.clone(),
             },
             s.meta.clone(),
             Encode::Copy, // extraction never re-encodes
@@ -111,7 +112,7 @@ mod tests {
 
     fn stream(input: usize, index: usize, kind: Kind, codec: &str, lang: Option<&str>) -> OutStream {
         OutStream::new(
-            Source { input, index, kind, codec: codec.into(), bitrate_kbps: None },
+            Source { input, index, kind, codec: codec.into(), bitrate_kbps: None, audio: None },
             Meta { language: lang.map(Into::into), ..Default::default() },
             Encode::Copy,
         )

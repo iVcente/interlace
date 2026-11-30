@@ -174,7 +174,7 @@ mod tests {
 
     fn stream(kind: Kind, codec: &str, encode: Encode) -> OutStream {
         OutStream::new(
-            Source { input: 0, index: 0, kind, codec: codec.into(), bitrate_kbps: None },
+            Source { input: 0, index: 0, kind, codec: codec.into(), bitrate_kbps: None, audio: None },
             Meta::default(),
             encode,
         )

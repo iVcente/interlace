@@ -595,7 +595,7 @@ mod tests {
     #[test]
     fn strict_interleave_goes_before_the_output() {
         use crate::model::{Encode, Input, Kind, Meta, OutStream, Source};
-        let source = Source { input: 0, index: 0, kind: Kind::Video, codec: "h264".into(), bitrate_kbps: None };
+        let source = Source { input: 0, index: 0, kind: Kind::Video, codec: "h264".into(), bitrate_kbps: None, audio: None };
         let project = Project {
             inputs: vec![Input::new("in.mkv".into())],
             streams: vec![OutStream::new(source, Meta::default(), Encode::Copy)],
@@ -795,7 +795,7 @@ progress=end\n";
             args.push(path(out));
             wait(spawn("ffmpeg", args, Some(180.0), Some(plan(out))).unwrap())
         };
-        let src = |input, index, kind| Source { input, index, kind, codec: String::new(), bitrate_kbps: None };
+        let src = |input, index, kind| Source { input, index, kind, codec: String::new(), bitrate_kbps: None, audio: None };
         let keep = |s| OutStream::new(s, Meta::default(), Encode::Copy);
         // A project the way interlace builds it, run through `run`.
         let built = |inputs: &[&PathBuf], streams: Vec<OutStream>, out: &Path| {

@@ -11,7 +11,7 @@
 //! `Project::append_probed`) are separate steps, so the UI can run the slow
 //! one, the ffprobe call, on a worker thread and apply its result afterwards.
 
-use crate::model::{Encode, Input, Kind, Meta, OutStream, Project, Source};
+use crate::model::{AudioFormat, Encode, Input, Kind, Meta, OutStream, Project, Source};
 use crate::run::no_window;
 use serde::Deserialize;
 use std::io::Read;
@@ -40,6 +40,16 @@ struct RawStream {
     /// streams (notably lossless/variable). Parsed to kbps in `map_probe_streams`.
     #[serde(default)]
     bit_rate: Option<String>,
+    /// Audio only: samples per second as a decimal string, e.g. "48000".
+    #[serde(default)]
+    sample_rate: Option<String>,
+    /// Audio only: the channel count.
+    #[serde(default)]
+    channels: Option<u32>,
+    /// Audio only: ffmpeg's layout name, e.g. "5.1(side)". Absent or empty
+    /// when the source doesn't declare one.
+    #[serde(default)]
+    channel_layout: Option<String>,
     #[serde(default)]
     tags: RawTags,
     #[serde(default)]
@@ -205,6 +215,7 @@ fn map_probe_streams(streams: &[RawStream], input: usize) -> Vec<OutStream> {
                     .as_deref()
                     .and_then(|s| s.parse::<u64>().ok())
                     .map(|bps| ((bps + 500) / 1000) as u32),
+                audio: (kind == Kind::Audio).then(|| audio_format(rs)),
             },
             Meta {
                 language: rs.tags.language.clone(),
@@ -216,6 +227,18 @@ fn map_probe_streams(streams: &[RawStream], input: usize) -> Vec<OutStream> {
         ));
     }
     out
+}
+
+/// The sample rate and channels of an audio stream. ffprobe reports "0" or
+/// leaves fields out when a codec doesn't declare them, so those read as `None`.
+/// @param rs The probed audio stream.
+/// @return Whatever of its format ffprobe knew.
+fn audio_format(rs: &RawStream) -> AudioFormat {
+    AudioFormat {
+        sample_rate_hz: rs.sample_rate.as_deref().and_then(|s| s.parse().ok()).filter(|&hz| hz > 0),
+        channels: rs.channels.filter(|&n| n > 0),
+        layout: rs.channel_layout.clone().filter(|l| !l.is_empty()),
+    }
 }
 
 impl Project {
@@ -314,6 +337,9 @@ mod tests {
             codec_type: codec_type.into(),
             codec_name: codec_name.into(),
             bit_rate: None,
+            sample_rate: None,
+            channels: None,
+            channel_layout: None,
             tags: RawTags::default(),
             disposition: RawDisposition::default(),
         }
@@ -345,6 +371,28 @@ mod tests {
         let streams = map_probe_streams(&[audio, no_rate], 0);
         assert_eq!(streams[0].source.bitrate_kbps, Some(138));
         assert_eq!(streams[1].source.bitrate_kbps, None);
+    }
+
+    /// Audio keeps its sample rate and layout; ffprobe's "0" and empty
+    /// placeholders read as unknown, and other kinds carry no audio format.
+    #[test]
+    fn map_probe_streams_reads_audio_format() {
+        let mut surround = raw(0, "audio", "eac3");
+        surround.sample_rate = Some("48000".into());
+        surround.channels = Some(6);
+        surround.channel_layout = Some("5.1(side)".into());
+        let mut unknown = raw(1, "audio", "opus");
+        unknown.sample_rate = Some("0".into());
+        unknown.channel_layout = Some(String::new());
+        let video = raw(2, "video", "h264");
+
+        let streams = map_probe_streams(&[surround, unknown, video], 0);
+        assert_eq!(
+            streams[0].source.audio,
+            Some(AudioFormat { sample_rate_hz: Some(48000), channels: Some(6), layout: Some("5.1(side)".into()) })
+        );
+        assert_eq!(streams[1].source.audio, Some(AudioFormat::default()));
+        assert_eq!(streams[2].source.audio, None);
     }
 
     /// A cancelled token starts nothing: even a binary that doesn't exist
