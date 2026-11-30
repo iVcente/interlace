@@ -3,9 +3,12 @@
 //! clip, and side by side they read as settings of the export.
 //!
 //! The run card shows the OUTPUT path with a browse button; running, a progress
-//! bar with percent, elapsed time and speed (Run turns into Cancel); finished,
-//! one line saying what was written or why it failed, with Show in folder or
-//! View log. Messages are always one truncated line, so nothing overlaps the bar.
+//! bar with percent, elapsed time and speed (Run turns into Cancel), then the
+//! interleaving check's own bar; finished, one line saying what was written or
+//! why it failed, with Show in folder or View log. A failed check says which
+//! track may freeze and from when, with Remux again and Details, a window that
+//! explains it in full. Messages are always one truncated line, so nothing
+//! overlaps the bar.
 //!
 //! The preview card, above it because previewing comes first, has a START time,
 //! a 10/30/60 s length, and a dropdown each for the clip's audio and subtitle
@@ -17,6 +20,7 @@
 
 use super::widgets::{self, line};
 use super::{InterlaceApp, JobKind, Outcome, RunState, format_offset, pick_output_file, short_name, theme};
+use crate::check;
 use crate::model::{Kind, Project};
 use crate::preview::{self, TrackPick};
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Ui, vec2};
@@ -38,6 +42,8 @@ struct Actions {
     show_folder: Option<std::path::PathBuf>,
     view_log: bool,
     dismiss: bool,
+    /// Remux again was pressed (see `InterlaceApp::remux_again`).
+    remux_again: bool,
 }
 
 pub(super) fn show(ui: &mut Ui, app: &mut InterlaceApp) {
@@ -59,6 +65,9 @@ pub(super) fn show(ui: &mut Ui, app: &mut InterlaceApp) {
     }
     if act.view_log {
         app.show_log = true;
+    }
+    if act.remux_again {
+        app.remux_again();
     }
     if act.dismiss {
         app.run_state = RunState::Idle;
@@ -88,15 +97,20 @@ fn card_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// The row's trailing buttons, from the right: dismiss, then an optional `extra`
-/// as `(icon, label)`. Returns whether `extra` was clicked.
-fn trailing_buttons(ui: &mut Ui, act: &mut Actions, extra: Option<(&str, &str)>) -> bool {
-    let mut clicked = false;
+/// The row's trailing buttons, from the right: dismiss, then each of `extras`
+/// as `(icon, label, hover)`, the first nearest dismiss. Returns the index of
+/// the extra clicked, if any.
+fn trailing_buttons(ui: &mut Ui, act: &mut Actions, extras: &[(&str, &str, &str)]) -> Option<usize> {
+    let mut clicked = None;
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         act.dismiss = widgets::close_x(ui, 20.0, "Dismiss");
-        if let Some((glyph, label)) = extra {
-            clicked = ui.add(widgets::button(widgets::with_icon(glyph, label))).clicked();
+        for (i, (glyph, label, hover)) in extras.iter().enumerate() {
+            let resp = ui.add(widgets::button(widgets::with_icon(glyph, label)));
+            let resp = if hover.is_empty() { resp } else { resp.on_hover_text(*hover) };
+            if resp.clicked() {
+                clicked = Some(i);
+            }
         }
     });
     clicked
@@ -139,6 +153,10 @@ fn run_row(ui: &mut Ui, app: &mut InterlaceApp, act: &mut Actions) {
 
     // The rest of the row.
     match &app.run_state {
+        RunState::Running { job, fraction, checking: true, .. } if !job.is_preview() => {
+            let text = format!("Checking interleaving · {:.0}%", fraction * 100.0);
+            progress(ui, *fraction, &text);
+        }
         RunState::Running { job, fraction, speed, .. } if !job.is_preview() => {
             let elapsed = job.started.elapsed().as_secs();
             let speed = speed.map(|s| format!(" · {s:.1}×")).unwrap_or_default();
@@ -146,24 +164,42 @@ fn run_row(ui: &mut Ui, app: &mut InterlaceApp, act: &mut Actions) {
             progress(ui, *fraction, &text);
         }
         RunState::Done { job, outcome } if !job.is_preview() => match outcome {
-            Outcome::Wrote { bytes, secs } => {
+            Outcome::Wrote { bytes, secs, unchecked } => {
                 let output = match &job.kind {
                     JobKind::Run { output } => output.clone(),
                     JobKind::Preview { .. } => None,
                 };
                 let what = output.as_ref().map_or("the output".to_string(), |p| p.display().to_string());
                 let size = bytes.map(|b| format!(" · {}", human_size(b))).unwrap_or_default();
-                let text = format!("Wrote {what}{size} in {}", human_secs(*secs));
-                message(ui, icon::CHECK_CIRCLE, &text, theme::SUCCESS, |ui| {
-                    let extra = output.is_some().then_some((icon::FOLDER_OPEN, "Show in folder"));
-                    if trailing_buttons(ui, act, extra) {
+                let note = if unchecked.is_some() { " · interleaving not checked" } else { "" };
+                let text = format!("Wrote {what}{size} in {}{note}", human_secs(*secs));
+                let resp = message(ui, icon::CHECK_CIRCLE, &text, theme::SUCCESS, |ui| {
+                    let extras: &[_] = if output.is_some() { &[(icon::FOLDER_OPEN, "Show in folder", "")] } else { &[] };
+                    if trailing_buttons(ui, act, extras).is_some() {
                         act.show_folder = output.clone();
                     }
                 });
+                if let Some(why) = unchecked {
+                    resp.on_hover_text(format!("The check after the run couldn't finish: {why}"));
+                }
+            }
+            Outcome::Misinterleaved { bad, names, strict } => {
+                let text = check::summary(bad, names);
+                let resp = message(ui, icon::WARNING, &text, theme::WARNING, |ui| {
+                    let details = (icon::INFO, "Details", "What was found, why it happens, and what to try");
+                    let remux = (icon::ARROWS_CLOCKWISE, "Remux again", check::FIX);
+                    let extras: &[_] = if *strict { &[details] } else { &[details, remux] };
+                    match trailing_buttons(ui, act, extras) {
+                        Some(0) => act.view_log = true,
+                        Some(_) => act.remux_again = true,
+                        None => {}
+                    }
+                });
+                resp.on_hover_text(check::stretch_lines(bad, names).join("\n"));
             }
             Outcome::Cancelled => {
                 message(ui, icon::INFO, "Run cancelled. The output file may be incomplete.", theme::WEAK, |ui| {
-                    trailing_buttons(ui, act, None);
+                    trailing_buttons(ui, act, &[]);
                 });
             }
             Outcome::Failed { message: text, .. } => failure(ui, act, text),
@@ -291,22 +327,25 @@ fn progress(ui: &mut Ui, fraction: f32, text: &str) {
 }
 
 /// A one-line status message spanning the label and content columns, with the
-/// row's trailing buttons laid out by `trailing` from the right.
-fn message(ui: &mut Ui, glyph: &str, text: &str, color: Color32, trailing: impl FnOnce(&mut Ui)) {
+/// row's trailing buttons laid out by `trailing` from the right. Returns the
+/// message text's response, for a hover.
+fn message(ui: &mut Ui, glyph: &str, text: &str, color: Color32, trailing: impl FnOnce(&mut Ui)) -> egui::Response {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         trailing(ui);
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            widgets::status_line(ui, glyph, text, color);
-        });
-    });
+            widgets::status_line(ui, glyph, text, color)
+        })
+        .inner
+    })
+    .inner
 }
 
 /// A failed job's one-line reason, with View log and dismiss.
 fn failure(ui: &mut Ui, act: &mut Actions, text: &str) {
     message(ui, icon::X_CIRCLE, text, theme::ERROR, |ui| {
-        act.view_log = trailing_buttons(ui, act, Some((icon::FILE_TEXT, "View log")));
+        act.view_log = trailing_buttons(ui, act, &[(icon::FILE_TEXT, "View log", "")]).is_some();
     });
 }
 
@@ -471,9 +510,14 @@ fn track_picker(ui: &mut Ui, project: &Project, kind: Kind, label: &str, pick: &
     }
 }
 
-/// The View log window: the failed job's stderr, scrollable, with Copy.
+/// The window explaining the last outcome: View log for a failed job, Details
+/// for a failed interleaving check.
 pub(super) fn log_window(ctx: &egui::Context, app: &mut InterlaceApp) {
     if !app.show_log {
+        return;
+    }
+    if let RunState::Done { outcome: Outcome::Misinterleaved { .. }, .. } = &app.run_state {
+        details_window(ctx, app);
         return;
     }
     let RunState::Done { outcome: Outcome::Failed { log, .. }, .. } = &app.run_state else {
@@ -505,6 +549,57 @@ pub(super) fn log_window(ctx: &egui::Context, app: &mut InterlaceApp) {
         ctx.copy_text(log.clone());
     }
     app.show_log = open;
+}
+
+/// The Details window of a failed interleaving check: each bad stretch, what it
+/// means for playback, why it happens, and Remux again unless this run already
+/// was one.
+fn details_window(ctx: &egui::Context, app: &mut InterlaceApp) {
+    let RunState::Done { outcome: Outcome::Misinterleaved { bad, names, strict }, .. } = &app.run_state else {
+        return;
+    };
+    let mut open = true;
+    let mut remux = false;
+    let section = |ui: &mut Ui, title: &str| {
+        ui.add_space(10.0);
+        ui.label(widgets::caps(title, theme::WEAK));
+        ui.add_space(2.0);
+    };
+    let para = |ui: &mut Ui, text: &str| {
+        ui.add(egui::Label::new(RichText::new(text).size(13.0).color(theme::TEXT)).wrap());
+    };
+    egui::Window::new(RichText::new("Playback may freeze").font(theme::medium_font(14.0)))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(560.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(560.0);
+            section(ui, "WHAT WAS FOUND");
+            for line in check::stretch_lines(bad, names) {
+                para(ui, &format!("•  {line}"));
+            }
+            ui.add_space(4.0);
+            para(ui, &check::advice(bad));
+            section(ui, "WHY IT HAPPENS");
+            para(ui, check::WHY);
+            section(ui, "WHAT TO DO");
+            if *strict {
+                para(ui, "This file was already written with -max_interleave_delta 0, which should rule this out. \
+                          Please keep the file and the command: it's a case interlace doesn't handle yet.");
+            } else {
+                para(ui, check::FIX);
+                ui.add_space(8.0);
+                remux = ui
+                    .add_enabled(app.run_blocker().is_none(), widgets::accent_button(&widgets::with_icon(icon::ARROWS_CLOCKWISE, "Remux again")))
+                    .clicked();
+            }
+        });
+    app.show_log = open;
+    if remux {
+        app.remux_again();
+    }
 }
 
 /// A byte count as `1.41 GB` / `350 MB` / `12 KB`.

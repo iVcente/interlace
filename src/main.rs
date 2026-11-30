@@ -6,9 +6,14 @@
 //!   interlace <file>               launch the UI, preloaded with <file>
 //!   interlace <file> --print       print the ffmpeg command and exit (no UI)
 //!   interlace <file> --run [--out] run it, streaming progress, and exit (no UI)
+//!   ... --run --strict-interleave  same, with ffmpeg's -max_interleave_delta 0
+//!
+//! A `--run` that needs it is checked afterwards (`check.rs`); a bad check
+//! prints what was found and exits with code 2, the file kept.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod args;
+mod check;
 mod extract;
 mod model;
 mod preview;
@@ -72,17 +77,19 @@ fn cli(argv: &[String]) -> i32 {
     let mut file: Option<String> = None;
     let mut out: Option<String> = None;
     let mut do_run = false;
+    let mut strict = false;
     let mut it = argv.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--run" => do_run = true,
+            "--strict-interleave" => strict = true,
             "--print" => {} // print is implicit below
             "--out" => out = it.next().cloned(),
             _ => file = Some(arg.clone()),
         }
     }
     let Some(file) = file else {
-        eprintln!("usage: interlace <media-file> [--print] [--run] [--out <path>]");
+        eprintln!("usage: interlace <media-file> [--print] [--run [--strict-interleave]] [--out <path>]");
         return 1;
     };
 
@@ -102,14 +109,26 @@ fn cli(argv: &[String]) -> i32 {
 
     if do_run {
         println!("→ output: {}", project.output.display());
-        return execute(ffmpeg, &project);
+        return execute(ffmpeg, ffprobe, &project, strict);
     }
     0
 }
 
-/// Run the project and render progress to the terminal.
-fn execute(ffmpeg: &str, project: &Project) -> i32 {
-    let updates = match run::run(ffmpeg, project, true) {
+/// Run the project and render progress to the terminal, then the check's
+/// verdict. Returns 0 on success, 1 when ffmpeg failed, 2 when the output was
+/// written but failed its interleaving check.
+fn execute(ffmpeg: &str, ffprobe: &str, project: &Project, strict: bool) -> i32 {
+    let names = check::plain_names(project);
+    let options = run::RunOptions {
+        overwrite: true,
+        strict_interleave: strict,
+        check: check::needed(project).then(|| check::Plan {
+            ffprobe: ffprobe.into(),
+            output: project.output.clone(),
+            duration: project.duration_secs,
+        }),
+    };
+    let updates = match run::run(ffmpeg, project, options) {
         Ok(handle) => handle.rx,
         Err(e) => {
             eprintln!("error: {e}");
@@ -135,13 +154,15 @@ fn execute(ffmpeg: &str, project: &Project) -> i32 {
                 );
                 let _ = std::io::stdout().flush();
             }
-            RunUpdate::Finished { result } => {
+            RunUpdate::Checking { fraction } => {
+                let pct = fraction.map(|f| format!("{:5.1}%", f * 100.0)).unwrap_or_else(|| "  ?  ".into());
+                print!("\r  checking interleaving {pct}                              ");
+                let _ = std::io::stdout().flush();
+            }
+            RunUpdate::Finished { result, check } => {
                 println!();
                 return match result {
-                    Ok(()) => {
-                        println!("done.");
-                        0
-                    }
+                    Ok(()) => report_check(&check, &names, strict),
                     Err(f) => {
                         let code = f.code.map(|c| c.to_string()).unwrap_or_else(|| "?".into());
                         eprintln!("ffmpeg failed (exit {code}):");
@@ -153,4 +174,30 @@ fn execute(ffmpeg: &str, project: &Project) -> i32 {
         }
     }
     0
+}
+
+/// Print how the check after a run went and return the CLI's exit code for a
+/// run whose ffmpeg succeeded.
+fn report_check(outcome: &check::Outcome, names: &[String], strict: bool) -> i32 {
+    match outcome {
+        check::Outcome::Bad(bad) => {
+            eprintln!("{}", check::summary(bad, names));
+            for line in check::stretch_lines(bad, names) {
+                eprintln!("  {line}");
+            }
+            eprintln!("{}", check::advice(bad));
+            if !strict {
+                eprintln!("To fix it, run again with --strict-interleave. {}", check::FIX);
+            }
+            2
+        }
+        check::Outcome::Skipped(why) => {
+            println!("done (interleaving not checked: {why}).");
+            0
+        }
+        check::Outcome::NotRun | check::Outcome::Clean => {
+            println!("done.");
+            0
+        }
+    }
 }

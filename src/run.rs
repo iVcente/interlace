@@ -8,10 +8,16 @@
 //! (a CLI today, the egui UI later) just consumes `RunUpdate`s from the channel.
 //!
 //! No async runtime: plain threads + a channel keep the dependency surface small.
+//!
+//! A model-driven run that could misinterleave (`check::needed`) carries a
+//! `check::Plan`: once ffmpeg succeeds, the same job goes on to check the output
+//! (`RunUpdate::Checking`), so Cancel and the progress bar cover both steps.
 
+use crate::check;
 use crate::model::Project;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -41,7 +47,25 @@ pub struct RunFailure {
 #[derive(Debug, Clone)]
 pub enum RunUpdate {
     Progress(Progress),
-    Finished { result: Result<(), RunFailure> },
+    /// ffmpeg is done and the output is being checked; the fraction checked so
+    /// far, when the duration is known.
+    Checking { fraction: Option<f64> },
+    /// The job is over. `check` says how the check after it went: `NotRun`
+    /// when ffmpeg failed or the run didn't need one.
+    Finished { result: Result<(), RunFailure>, check: check::Outcome },
+}
+
+/// How a model-driven run is launched.
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    /// The user confirmed replacing an existing output (`-y`).
+    pub overwrite: bool,
+    /// Add `-max_interleave_delta 0`, which makes ffmpeg keep every track next
+    /// to its video however long it waits, at the cost of memory. Only the
+    /// Remux again of a run that failed its check sets it.
+    pub strict_interleave: bool,
+    /// Check the output once ffmpeg succeeds, if set.
+    pub check: Option<check::Plan>,
 }
 
 /// A launched ffmpeg job: its update channel, plus a way to stop it early.
@@ -50,13 +74,17 @@ pub struct RunHandle {
     pub rx: Receiver<RunUpdate>,
     /// The child process, shared with the thread that waits on it. `None` only
     /// for the test-built handles that have no process behind them.
+    /// The check's ffprobe takes ffmpeg's place in it once ffmpeg is done.
     child: Option<Arc<Mutex<Child>>>,
+    /// Set by `cancel`, so the check doesn't start a process after it.
+    cancelled: Arc<AtomicBool>,
 }
 
 impl RunHandle {
-    /// Kill the ffmpeg process. The run thread still reports `Finished` (as a
-    /// failure), so callers keep draining `rx` as usual.
+    /// Kill the running process (ffmpeg, or the check's ffprobe). The run thread
+    /// still reports `Finished`, so callers keep draining `rx` as usual.
     pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
         if let Some(child) = &self.child
             && let Ok(mut child) = child.lock()
         {
@@ -67,7 +95,7 @@ impl RunHandle {
     /// A handle with no process behind it, fed by the caller's sender.
     #[cfg(test)]
     pub fn detached(rx: Receiver<RunUpdate>) -> Self {
-        Self { rx, child: None }
+        Self { rx, child: None, cancelled: Arc::default() }
     }
 }
 
@@ -78,20 +106,23 @@ impl RunHandle {
 /// existing output is an error caught *here* rather than a hang inside ffmpeg's
 /// interactive prompt. Either way we pass `-nostdin` so ffmpeg can never block
 /// waiting on input.
-pub fn run(
-    ffmpeg: &str,
-    project: &Project,
-    overwrite: bool,
-) -> Result<RunHandle, String> {
+pub fn run(ffmpeg: &str, project: &Project, options: RunOptions) -> Result<RunHandle, String> {
     // Pre-check existence ourselves (the UI will confirm before calling us).
-    if !overwrite && project.output.exists() {
+    if !options.overwrite && project.output.exists() {
         return Err(format!(
             "output already exists: {}",
             project.output.display()
         ));
     }
 
-    // Global options first, then the project's own `-i … -map … output`.
+    let args = run_args(project, &options);
+    spawn(ffmpeg, args, project.duration_secs, options.check)
+}
+
+/// The full argv of a model-driven run: global options first, then the
+/// project's own `-i … -map … output`, with `-max_interleave_delta 0` before the
+/// output path when `options` asks for it.
+fn run_args(project: &Project, options: &RunOptions) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -100,12 +131,18 @@ pub fn run(
         "-progress".into(),
         "pipe:1".into(),
     ];
-    if overwrite {
+    if options.overwrite {
         args.push("-y".into());
     }
-    args.extend(project.to_args());
-
-    spawn(ffmpeg, args, project.duration_secs)
+    let mut command = project.to_args();
+    if options.strict_interleave {
+        // An output option, so it goes right before the output path.
+        let output = command.pop();
+        command.extend(["-max_interleave_delta".into(), "0".into()]);
+        command.extend(output);
+    }
+    args.extend(command);
+    args
 }
 
 /// Run a user-edited command verbatim — the "escape hatch". `args` are the
@@ -129,7 +166,7 @@ pub fn run_raw(
         "pipe:1".into(),
     ];
     args.extend(user_args);
-    spawn(ffmpeg, args, duration)
+    spawn(ffmpeg, args, duration, None)
 }
 
 /// Render a preview clip from `Project::preview_args`. The clip goes to a
@@ -146,7 +183,7 @@ pub fn run_preview(ffmpeg: &str, preview_args: Vec<String>, len: f64) -> Result<
         "-y".into(),
     ];
     args.extend(preview_args);
-    spawn(ffmpeg, args, Some(len))
+    spawn(ffmpeg, args, Some(len), None)
 }
 
 /// Open `path` in the user's default app for its type (the media player, for a
@@ -191,10 +228,15 @@ pub fn open_in_default_app(path: &std::path::Path) -> Result<(), String> {
         .map_err(|e| format!("could not open {}: {e}", path.display()))
 }
 
-/// Launch ffmpeg with the fully-assembled `args` and stream updates back.
-/// Shared by [`run`] (model-driven), [`run_raw`] (escape hatch) and
-/// [`run_preview`].
-fn spawn(ffmpeg: &str, args: Vec<String>, duration: Option<f64>) -> Result<RunHandle, String> {
+/// Launch ffmpeg with the fully-assembled `args` and stream updates back, then
+/// check the output with `check` if ffmpeg succeeded. Shared by [`run`]
+/// (model-driven), [`run_raw`] (escape hatch) and [`run_preview`].
+fn spawn(
+    ffmpeg: &str,
+    args: Vec<String>,
+    duration: Option<f64>,
+    check: Option<check::Plan>,
+) -> Result<RunHandle, String> {
     let mut cmd = Command::new(ffmpeg);
     cmd.args(&args)
         .stdin(Stdio::null())
@@ -214,6 +256,8 @@ fn spawn(ffmpeg: &str, args: Vec<String>, duration: Option<f64>) -> Result<RunHa
 
     let child = Arc::new(Mutex::new(child));
     let waiter = Arc::clone(&child);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&cancelled);
     let (tx, rx) = channel();
     thread::spawn(move || {
         // Forward every progress block as it arrives.
@@ -239,10 +283,19 @@ fn spawn(ffmpeg: &str, args: Vec<String>, duration: Option<f64>) -> Result<RunHa
                 stderr_tail: format!("could not wait on ffmpeg: {e}"),
             }),
         };
-        let _ = tx.send(RunUpdate::Finished { result });
+        let check = match (&result, check) {
+            (Ok(()), Some(plan)) => {
+                let _ = tx.send(RunUpdate::Checking { fraction: None });
+                check::run(&plan, &waiter, &stop, |fraction| {
+                    let _ = tx.send(RunUpdate::Checking { fraction });
+                })
+            }
+            _ => check::Outcome::NotRun,
+        };
+        let _ = tx.send(RunUpdate::Finished { result, check });
     });
 
-    Ok(RunHandle { rx, child: Some(child) })
+    Ok(RunHandle { rx, child: Some(child), cancelled })
 }
 
 /// Probe a binary by running `<program> -version`, returning its first line
@@ -429,6 +482,28 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    /// Remux again's `-max_interleave_delta 0` is an output option: it sits
+    /// right before the output path, and plain runs don't carry it.
+    #[test]
+    fn strict_interleave_goes_before_the_output() {
+        use crate::model::{Encode, Input, Kind, Meta, OutStream, Source};
+        let source = Source { input: 0, index: 0, kind: Kind::Video, codec: "h264".into(), bitrate_kbps: None };
+        let project = Project {
+            inputs: vec![Input::new("in.mkv".into())],
+            streams: vec![OutStream::new(source, Meta::default(), Encode::Copy)],
+            title: None,
+            output: "out.mkv".into(),
+            duration_secs: None,
+        };
+        let strict = RunOptions { overwrite: true, strict_interleave: true, check: None };
+        let args = run_args(&project, &strict);
+        assert_eq!(&args[args.len() - 3..], ["-max_interleave_delta", "0", "out.mkv"]);
+        assert!(args.contains(&"-y".to_string()));
+        let plain = run_args(&project, &RunOptions::default());
+        assert!(!plain.contains(&"-max_interleave_delta".to_string()));
+        assert_eq!(plain.last().map(String::as_str), Some("out.mkv"));
+    }
+
     #[test]
     fn parses_speed_and_na() {
         assert_eq!(parse_speed("1.53x"), Some(1.53));
@@ -530,5 +605,132 @@ progress=end\n";
     fn join_args_leaves_plain_tokens_bare() {
         let args: Vec<String> = ["-map", "0:a:1", "-c:a:0", "libopus", r"C:\a\b.mkv"].map(String::from).into();
         assert_eq!(join_args(&args), r"-map 0:a:1 -c:a:0 libopus C:\a\b.mkv");
+    }
+
+    /// The handoff's regression cases against real ffmpeg/ffprobe (on PATH):
+    /// a 3-minute film whose subtitles have a 147 s gap, plus a dub. The old
+    /// layout (subtitles on the film's own `-i`) stores the dub late (case A),
+    /// or the added audio early when the added file carries subtitles too
+    /// (case C); interlace's layout (cases B and D) and Remux again's
+    /// `-max_interleave_delta 0` pass. Run with `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "needs ffmpeg and ffprobe on PATH; takes about a minute"]
+    fn interleaving_cases_against_real_ffmpeg() {
+        use crate::check::{self, Outcome, Plan};
+        use crate::model::{Encode, Input, Kind, Meta, OutStream, Source};
+        use std::path::{Path, PathBuf};
+
+        let dir = std::env::temp_dir().join(format!("interlace-interleave-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name);
+        let path = |p: &Path| p.display().to_string();
+
+        /// Run ffmpeg to completion with `args`, panicking with its stderr on failure.
+        fn ffmpeg(args: &[String]) {
+            let out = Command::new("ffmpeg").args(["-hide_banner", "-loglevel", "error", "-y"]).args(args).output().unwrap();
+            assert!(out.status.success(), "ffmpeg {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let strs = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // The inputs, as in the handoff.
+        std::fs::write(
+            at("subs.srt"),
+            "1\n00:00:01,000 --> 00:00:03,000\nOne\n\n2\n00:02:30,000 --> 00:02:32,000\nTwo\n\n3\n00:02:55,000 --> 00:02:57,000\nThree\n",
+        )
+        .unwrap();
+        let (film, dub, dubsubs, srt) = (at("film.mkv"), at("dub.m4a"), at("dubsubs.mkv"), at("subs.srt"));
+        let mut gen_film = strs(&["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24000/1001:duration=180", "-f", "lavfi", "-i", "sine=frequency=440:duration=180", "-i"]);
+        gen_film.extend([path(&srt)]);
+        gen_film.extend(strs(&["-map", "0", "-map", "1", "-map", "2", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-c:s", "srt"]));
+        gen_film.push(path(&film));
+        ffmpeg(&gen_film);
+        let mut gen_dub = strs(&["-f", "lavfi", "-i", "sine=frequency=660:duration=180", "-c:a", "aac"]);
+        gen_dub.push(path(&dub));
+        ffmpeg(&gen_dub);
+        let mut gen_dubsubs = strs(&["-i"]);
+        gen_dubsubs.extend([path(&dub), "-i".into(), path(&srt)]);
+        gen_dubsubs.extend(strs(&["-map", "0", "-map", "1", "-c", "copy", "-c:s", "srt"]));
+        gen_dubsubs.push(path(&dubsubs));
+        ffmpeg(&gen_dubsubs);
+
+        let plan = |output: &Path| Plan { ffprobe: "ffprobe".into(), output: output.to_path_buf(), duration: Some(180.0) };
+        /// Drain a job and return how its check went, asserting ffmpeg succeeded.
+        fn wait(handle: RunHandle) -> Outcome {
+            for update in handle.rx {
+                if let RunUpdate::Finished { result, check } = update {
+                    assert!(result.is_ok(), "{result:?}");
+                    return check;
+                }
+            }
+            panic!("the job ended without Finished");
+        }
+        /// The worst lag over all bad stretches, in the given direction.
+        fn worst(outcome: &Outcome, late: bool) -> f64 {
+            match outcome {
+                Outcome::Bad(bad) => bad.iter().filter(|s| s.late == late).map(|s| s.worst).fold(0.0, f64::max),
+                other => panic!("expected bad stretches, got {other:?}"),
+            }
+        }
+        // The old layout, run verbatim the way interlace used to build it.
+        let raw = |inputs: &[&PathBuf], maps: &[&str], out: &Path, strict: bool| {
+            let mut args = strs(&["-hide_banner", "-loglevel", "warning", "-nostdin", "-progress", "pipe:1", "-y"]);
+            for i in inputs {
+                args.extend(["-i".into(), path(i)]);
+            }
+            for m in maps {
+                args.extend(["-map".into(), m.to_string()]);
+            }
+            args.extend(strs(&["-c", "copy"]));
+            if strict {
+                args.extend(strs(&["-max_interleave_delta", "0"]));
+            }
+            args.push(path(out));
+            wait(spawn("ffmpeg", args, Some(180.0), Some(plan(out))).unwrap())
+        };
+        let src = |input, index, kind| Source { input, index, kind, codec: String::new(), bitrate_kbps: None };
+        let keep = |s| OutStream::new(s, Meta::default(), Encode::Copy);
+        // A project the way interlace builds it, run through `run`.
+        let built = |inputs: &[&PathBuf], streams: Vec<OutStream>, out: &Path| {
+            let project = Project {
+                inputs: inputs.iter().map(|p| Input::new((*p).clone())).collect(),
+                streams,
+                title: None,
+                output: out.to_path_buf(),
+                duration_secs: Some(180.0),
+            };
+            assert!(check::needed(&project));
+            let options = RunOptions { overwrite: true, strict_interleave: false, check: Some(plan(out)) };
+            (wait(run("ffmpeg", &project, options).unwrap()), project.to_args())
+        };
+
+        // A: film subtitles on the film's own `-i` → the dub is stored late.
+        let a = raw(&[&film, &dub], &["0:v", "0:a", "1:a", "0:s"], &at("A.mkv"), false);
+        assert!(worst(&a, true) > 100.0, "{a:?}");
+        // Remux again on A: the same layout with -max_interleave_delta 0 passes.
+        let a_strict = raw(&[&film, &dub], &["0:v", "0:a", "1:a", "0:s"], &at("A-strict.mkv"), true);
+        assert_eq!(a_strict, Outcome::Clean);
+
+        // B: interlace's layout for film + dub.
+        let film_streams = || vec![keep(src(0, 0, Kind::Video)), keep(src(0, 1, Kind::Audio)), keep(src(1, 0, Kind::Audio)), keep(src(0, 2, Kind::Subtitle))];
+        let (b, b_args) = built(&[&film, &dub], film_streams(), &at("B.mkv"));
+        assert!(b_args.windows(2).any(|w| w[0] == "-map" && w[1] == "2:2"), "{b_args:?}");
+        assert_eq!(b, Outcome::Clean, "{b_args:?}");
+
+        // C: the added file carries audio and subtitles, both mapped from it →
+        // the added audio is stored early.
+        let c = raw(&[&film, &dubsubs], &["0:v", "0:a", "1:a", "1:s"], &at("C.mkv"), false);
+        assert!(worst(&c, false) > 100.0, "{c:?}");
+
+        // D: interlace's layout for that case.
+        let streams = vec![keep(src(0, 0, Kind::Video)), keep(src(0, 1, Kind::Audio)), keep(src(1, 0, Kind::Audio)), keep(src(1, 1, Kind::Subtitle))];
+        let (d, d_args) = built(&[&film, &dubsubs], streams, &at("D.mkv"));
+        assert!(d_args.windows(2).any(|w| w[0] == "-map" && w[1] == "2:1"), "{d_args:?}");
+        assert_eq!(d, Outcome::Clean, "{d_args:?}");
+
+        eprintln!("A: {a:?}
+C: {c:?}");
+        if std::env::var_os("INTERLACE_KEEP_TEST_FILES").is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

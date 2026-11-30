@@ -26,7 +26,10 @@
 //! (`undo`).
 //!
 //! Run and Preview share one ffmpeg slot (`run_state`): each disables the other,
-//! and the run card reports whichever is active or just finished.
+//! and the run card reports whichever is active or just finished. A run that
+//! could misinterleave is checked afterwards in the same slot (`check.rs`); if
+//! the check finds bad stretches, the run card says which track and where, and
+//! offers Remux again with `-max_interleave_delta 0` (`remux_again`).
 
 mod command;
 mod cues;
@@ -43,6 +46,7 @@ mod undo;
 pub(crate) mod theme;
 mod widgets;
 
+use crate::check;
 use crate::model::{Encode, OutStream, Project};
 use crate::run::{self, RunHandle, RunUpdate};
 use egui::{Frame, Margin, RichText};
@@ -72,12 +76,27 @@ pub(crate) struct Job {
     started: Instant,
     /// Set by Cancel, so the resulting non-zero exit isn't reported as a failure.
     cancelled: bool,
+    /// Set on a model-driven run that is checked afterwards: what its messages
+    /// and Remux again need.
+    checked: Option<Checked>,
+}
+
+/// What a checked run keeps for after it ends.
+pub(crate) struct Checked {
+    /// The project as it was run, so Remux again repeats exactly that run even
+    /// if the table changed since.
+    project: Project,
+    /// Each output stream's name as the table shows it, in output order.
+    names: Vec<String>,
+    /// Whether this run already used `-max_interleave_delta 0`, in which case
+    /// Remux again has nothing more to offer.
+    strict: bool,
 }
 
 impl Job {
     /// A job of `kind` starting now.
     fn new(kind: JobKind) -> Self {
-        Self { kind, started: Instant::now(), cancelled: false }
+        Self { kind, started: Instant::now(), cancelled: false, checked: None }
     }
 
     /// Whether this is a preview clip rather than a real run.
@@ -89,7 +108,12 @@ impl Job {
 /// How a finished job ended.
 pub(crate) enum Outcome {
     /// A run wrote its output: size (if it could be read) and wall time.
-    Wrote { bytes: Option<u64>, secs: f64 },
+    /// `unchecked` says why the check after it couldn't finish, if it couldn't.
+    Wrote { bytes: Option<u64>, secs: f64, unchecked: Option<String> },
+    /// A run wrote its output, but the check found tracks stored too far from
+    /// their video. `names` are the output streams' names, in output order;
+    /// `strict` is whether this run already used `-max_interleave_delta 0`.
+    Misinterleaved { bad: Vec<check::Stretch>, names: Vec<String>, strict: bool },
     /// A preview clip rendered and was handed to the default player.
     PreviewOpened,
     /// The user pressed Cancel.
@@ -109,6 +133,9 @@ pub(crate) enum RunState {
         fraction: f32,
         /// Encoding speed as a multiple of realtime, once ffmpeg reports it.
         speed: Option<f64>,
+        /// Whether ffmpeg is done and the output is being checked; `fraction`
+        /// then counts the check.
+        checking: bool,
     },
     Done { job: Job, outcome: Outcome },
 }
@@ -177,7 +204,8 @@ pub struct InterlaceApp {
     /// so on the frame this differs we force a discard to avoid a one-frame
     /// flash of id-clash outlines while the layout re-settles.
     prev_show_command: bool,
-    /// Whether the View log window (the failed job's stderr) is open.
+    /// Whether the window explaining the last outcome is open: View log (a
+    /// failed job's stderr) or Details (a failed interleaving check).
     pub(crate) show_log: bool,
     /// Whether the output path is being typed into, rather than shown as a
     /// field that keeps the end of the path visible.
@@ -430,6 +458,23 @@ impl InterlaceApp {
         }
     }
 
+    /// Run the last checked run again over the file it wrote, with
+    /// `-max_interleave_delta 0` (see `check::FIX`). Only offered after a run
+    /// whose check failed and that didn't use it already.
+    pub(crate) fn remux_again(&mut self) {
+        let RunState::Done { job: Job { checked: Some(checked), .. }, outcome: Outcome::Misinterleaved { .. } } =
+            &self.run_state
+        else {
+            return;
+        };
+        if checked.strict || self.run_blocker().is_some() {
+            return;
+        }
+        let project = checked.project.clone();
+        self.show_log = false;
+        self.start_run_project(project, true, true);
+    }
+
     /// Stop the running job (Run's or Preview's Cancel).
     pub(crate) fn cancel_job(&mut self) {
         if let RunState::Running { handle, job, .. } = &mut self.run_state {
@@ -460,7 +505,7 @@ impl InterlaceApp {
         if project.output.exists() {
             self.pending_run = Some(project);
         } else {
-            self.start_run_project(project, false);
+            self.start_run_project(project, false, false);
         }
     }
 
@@ -475,10 +520,26 @@ impl InterlaceApp {
         self.run_state = run_state_from(run::run_raw(&self.ffmpeg, args, duration), job);
     }
 
-    /// Launch `project` now (`overwrite` once the user confirmed it).
-    fn start_run_project(&mut self, project: Project, overwrite: bool) {
-        let job = Job::new(JobKind::Run { output: Some(project.output.clone()) });
-        self.run_state = run_state_from(run::run(&self.ffmpeg, &project, overwrite), job);
+    /// Launch `project` now (`overwrite` once the user confirmed it), checking
+    /// the output afterwards when it could misinterleave. `strict` adds
+    /// `-max_interleave_delta 0` (Remux again).
+    fn start_run_project(&mut self, project: Project, overwrite: bool, strict: bool) {
+        let mut job = Job::new(JobKind::Run { output: Some(project.output.clone()) });
+        let mut options = run::RunOptions { overwrite, strict_interleave: strict, check: None };
+        if check::needed(&project) {
+            let names: Vec<String> =
+                (0..project.streams.len()).filter(|&i| !project.streams[i].removed).map(|i| short_name(&project, i)).collect();
+            options.check = Some(check::Plan {
+                ffprobe: self.ffprobe.clone(),
+                output: project.output.clone(),
+                duration: project.duration_secs,
+            });
+            let result = run::run(&self.ffmpeg, &project, options);
+            job.checked = Some(Checked { project, names, strict });
+            self.run_state = run_state_from(result, job);
+            return;
+        }
+        self.run_state = run_state_from(run::run(&self.ffmpeg, &project, options), job);
     }
 
     /// Why a preview can't start right now, or `None` when it can. Drives both
@@ -555,10 +616,10 @@ impl InterlaceApp {
     /// Drain progress updates each frame while a job is active, and settle it
     /// into a `Done` outcome when it finishes.
     fn poll_run(&mut self, ctx: &egui::Context) {
-        let RunState::Running { handle, fraction, speed, .. } = &mut self.run_state else {
+        let RunState::Running { handle, fraction, speed, checking, .. } = &mut self.run_state else {
             return;
         };
-        let mut finished: Option<Result<(), run::RunFailure>> = None;
+        let mut finished: Option<(Result<(), run::RunFailure>, check::Outcome)> = None;
         loop {
             match handle.rx.try_recv() {
                 Ok(RunUpdate::Progress(p)) => {
@@ -569,27 +630,29 @@ impl InterlaceApp {
                         *speed = p.speed;
                     }
                 }
-                Ok(RunUpdate::Finished { result }) => {
-                    finished = Some(result);
+                Ok(RunUpdate::Checking { fraction: f }) => {
+                    *checking = true;
+                    *fraction = f.unwrap_or(0.0) as f32;
+                }
+                Ok(RunUpdate::Finished { result, check }) => {
+                    finished = Some((result, check));
                     break;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    finished = Some(Err(run::RunFailure {
-                        code: None,
-                        stderr_tail: "the run ended unexpectedly".into(),
-                    }));
+                    let failure = run::RunFailure { code: None, stderr_tail: "the run ended unexpectedly".into() };
+                    finished = Some((Err(failure), check::Outcome::NotRun));
                     break;
                 }
             }
         }
         // Keep animating while a run is live (egui otherwise sleeps until input).
         ctx.request_repaint();
-        let Some(result) = finished else { return };
+        let Some((result, check)) = finished else { return };
         let RunState::Running { job, .. } = std::mem::replace(&mut self.run_state, RunState::Idle) else {
             return;
         };
-        let outcome = finish(&job, result);
+        let outcome = finish(&job, result, check);
         self.run_state = settled(job, outcome);
     }
 
@@ -813,7 +876,7 @@ impl InterlaceApp {
 
         if start {
             if let Some(project) = self.pending_run.take() {
-                self.start_run_project(project, true);
+                self.start_run_project(project, true, false);
             }
         } else if cancel {
             self.pending_run = None;
@@ -919,11 +982,23 @@ fn resize_handle(ui: &egui::Ui, panel_id: &str, span: [egui::Pos2; 2]) {
     ui.painter().rect_filled(rect, egui::CornerRadius::same(1), color);
 }
 
-/// How `job` ended, given ffmpeg's verdict. A successful preview is opened in
-/// the default player here, so a failure to launch it is reported like any
-/// other failure.
-fn finish(job: &Job, result: Result<(), run::RunFailure>) -> Outcome {
+/// How `job` ended, given ffmpeg's verdict and the check after it. A successful
+/// preview is opened in the default player here, so a failure to launch it is
+/// reported like any other failure. A Cancel during the check leaves a complete
+/// file, so it reads as written but unchecked.
+fn finish(job: &Job, result: Result<(), run::RunFailure>, check: check::Outcome) -> Outcome {
     let secs = job.started.elapsed().as_secs_f64();
+    if result.is_ok()
+        && let check::Outcome::Bad(bad) = check
+    {
+        let (names, strict) = job.checked.as_ref().map_or((Vec::new(), false), |c| (c.names.clone(), c.strict));
+        return Outcome::Misinterleaved { bad, names, strict };
+    }
+    let unchecked = match check {
+        check::Outcome::Skipped(_) if job.cancelled => Some("check cancelled".to_string()),
+        check::Outcome::Skipped(why) => Some(why),
+        _ => None,
+    };
     match (result, &job.kind) {
         (Err(_), _) if job.cancelled => Outcome::Cancelled,
         (Err(f), _) => Outcome::Failed { message: failure_line(&f), log: f.stderr_tail },
@@ -934,6 +1009,7 @@ fn finish(job: &Job, result: Result<(), run::RunFailure>) -> Outcome {
         (Ok(()), JobKind::Run { output }) => Outcome::Wrote {
             bytes: output.as_deref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()),
             secs,
+            unchecked,
         },
     }
 }
@@ -958,7 +1034,7 @@ fn command_args(command: &str) -> Vec<String> {
 /// starting state can't drift apart.
 fn run_state_from(result: Result<RunHandle, String>, job: Job) -> RunState {
     match result {
-        Ok(handle) => RunState::Running { handle, job, fraction: 0.0, speed: None },
+        Ok(handle) => RunState::Running { handle, job, fraction: 0.0, speed: None, checking: false },
         Err(e) => RunState::Done {
             job,
             outcome: Outcome::Failed { message: e.clone(), log: e },
@@ -1600,7 +1676,7 @@ mod tests {
         let run = || Job::new(JobKind::Run { output: Some(PathBuf::from("movie.remux.mkv")) });
         let states: Vec<Box<dyn Fn() -> RunState>> = vec![
             Box::new(|| run_state_from(Ok(RunHandle::detached(std::sync::mpsc::channel().1)), run())),
-            Box::new(|| RunState::Done { job: run(), outcome: Outcome::Wrote { bytes: Some(1_410_000_000), secs: 38.0 } }),
+            Box::new(|| RunState::Done { job: run(), outcome: Outcome::Wrote { bytes: Some(1_410_000_000), secs: 38.0, unchecked: None } }),
             Box::new(|| RunState::Done {
                 job: run(),
                 outcome: Outcome::Failed { message: "ffmpeg exited with code 1: boom".into(), log: "a\nb\nboom".into() },
@@ -1621,6 +1697,96 @@ mod tests {
             app.show_log = true;
             render_at(&mut app, 1000.0, 650.0);
         }
+    }
+
+    /// A Scary Movie 2 style finding: the dub stored 2 min late from 67:03.
+    fn sm2_stretch() -> Vec<check::Stretch> {
+        vec![check::Stretch { stream: 2, late: true, from: 4023.0, to: 4477.0, worst: 122.0 }]
+    }
+
+    /// The interleaving check's states render: checking, a failed check with
+    /// its Details window open (first run and after Remux again), and a run
+    /// written but left unchecked.
+    #[test]
+    fn renders_check_states() {
+        let run = || Job::new(JobKind::Run { output: Some(PathBuf::from("movie.remux.mkv")) });
+        let names = || vec!["V0".to_string(), "A0 · eng".into(), "A1 · por · Português (dublado)".into()];
+        let states: Vec<Box<dyn Fn() -> RunState>> = vec![
+            Box::new(|| {
+                let mut state = run_state_from(Ok(RunHandle::detached(std::sync::mpsc::channel().1)), run());
+                if let RunState::Running { checking, fraction, .. } = &mut state {
+                    *checking = true;
+                    *fraction = 0.4;
+                }
+                state
+            }),
+            Box::new(|| RunState::Done {
+                job: run(),
+                outcome: Outcome::Misinterleaved { bad: sm2_stretch(), names: names(), strict: false },
+            }),
+            Box::new(|| RunState::Done {
+                job: run(),
+                outcome: Outcome::Misinterleaved { bad: sm2_stretch(), names: names(), strict: true },
+            }),
+            Box::new(|| RunState::Done {
+                job: run(),
+                outcome: Outcome::Wrote { bytes: Some(1), secs: 1.0, unchecked: Some("ffprobe failed".into()) },
+            }),
+        ];
+        for state in states {
+            for width in [1000.0, 1600.0] {
+                let mut app = app_with_demo();
+                app.run_state = state();
+                app.show_log = true;
+                render_at(&mut app, width, 650.0);
+            }
+        }
+    }
+
+    /// A bad check outranks a successful ffmpeg; a check that couldn't finish
+    /// still reports the file as written, saying why it's unchecked.
+    #[test]
+    fn finish_reports_the_check() {
+        let mut job = Job::new(JobKind::Run { output: None });
+        job.checked = Some(Checked { project: demo_project(), names: vec!["V0".into()], strict: true });
+        match finish(&job, Ok(()), check::Outcome::Bad(sm2_stretch())) {
+            Outcome::Misinterleaved { bad, names, strict } => {
+                assert_eq!(bad, sm2_stretch());
+                assert_eq!(names, ["V0"]);
+                assert!(strict);
+            }
+            _ => panic!("expected a failed check"),
+        }
+        let skipped = || check::Outcome::Skipped("ffprobe failed".into());
+        assert!(matches!(
+            finish(&job, Ok(()), skipped()),
+            Outcome::Wrote { unchecked: Some(why), .. } if why == "ffprobe failed"
+        ));
+        assert!(matches!(finish(&job, Ok(()), check::Outcome::Clean), Outcome::Wrote { unchecked: None, .. }));
+        job.cancelled = true;
+        assert!(matches!(
+            finish(&job, Ok(()), skipped()),
+            Outcome::Wrote { unchecked: Some(why), .. } if why == "check cancelled"
+        ));
+    }
+
+    /// Remux again does nothing after a run that already used
+    /// `-max_interleave_delta 0`, or when there's no failed check.
+    #[test]
+    fn remux_again_only_after_a_failed_first_check() {
+        let mut app = app_with_demo();
+        let mut job = Job::new(JobKind::Run { output: None });
+        job.checked = Some(Checked { project: demo_project(), names: Vec::new(), strict: true });
+        app.run_state = RunState::Done {
+            job,
+            outcome: Outcome::Misinterleaved { bad: sm2_stretch(), names: Vec::new(), strict: true },
+        };
+        app.remux_again();
+        assert!(matches!(app.run_state, RunState::Done { .. }));
+
+        app.run_state = RunState::Idle;
+        app.remux_again();
+        assert!(matches!(app.run_state, RunState::Idle));
     }
 
     /// A preview leaves a message only when it failed; a run always reports.
@@ -1657,14 +1823,14 @@ mod tests {
     fn finish_maps_results_to_outcomes() {
         let fail = || Err(run::RunFailure { code: Some(1), stderr_tail: "x\nNo such file".into() });
         let job = Job::new(JobKind::Run { output: None });
-        assert!(matches!(finish(&job, Ok(())), Outcome::Wrote { bytes: None, .. }));
-        match finish(&job, fail()) {
+        assert!(matches!(finish(&job, Ok(()), check::Outcome::NotRun), Outcome::Wrote { bytes: None, .. }));
+        match finish(&job, fail(), check::Outcome::NotRun) {
             Outcome::Failed { message, .. } => assert_eq!(message, "ffmpeg exited with code 1: No such file"),
             _ => panic!("expected a failure"),
         }
         let mut cancelled = Job::new(JobKind::Run { output: None });
         cancelled.cancelled = true;
-        assert!(matches!(finish(&cancelled, fail()), Outcome::Cancelled));
+        assert!(matches!(finish(&cancelled, fail(), check::Outcome::NotRun), Outcome::Cancelled));
     }
 
     /// Stream ids count per kind in output order, and short names fall back

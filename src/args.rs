@@ -8,9 +8,16 @@
 //!
 //! `preview_args` reuses the same body to render a short window of the output
 //! for a preview clip; its doc explains how seeks and sync offsets combine.
+//!
+//! Which `-i`s the command opens is decided by `InputPlan`. Besides sync offsets,
+//! it gives subtitles their own read of a file whenever the command has more than
+//! one: a subtitle track with a long gap, read from the same `-i` as video or
+//! audio, makes ffmpeg hold back its *other* inputs until the next subtitle
+//! arrives, and their packets end up stored minutes away from the video they
+//! play with (the Scary Movie 2 freeze, see `Read::subs`).
 
 use crate::model::{Encode, Kind, OutStream, Project};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Whether the output container accepts per-stream metadata and disposition.
@@ -18,7 +25,7 @@ use std::path::Path;
 /// reject `-metadata:s`/`-disposition` — extraction targets one of these — so we
 /// emit only `-map` + `-c copy` for them. Real containers (mkv/mp4/mov/webm, and
 /// the mka/mks single-stream fallbacks) take the tags.
-fn output_takes_stream_tags(output: &Path) -> bool {
+pub(crate) fn output_takes_stream_tags(output: &Path) -> bool {
     let ext = output
         .extension()
         .and_then(|e| e.to_str())
@@ -83,16 +90,40 @@ fn push_tag(a: &mut Vec<String>, spec: &str, key: &str, cur: &Option<String>, or
     }
 }
 
+/// One `-i` of the command. Options placed before an `-i` (`-itsoffset`, a
+/// preview's `-ss`) are derived from these fields alone, so a second read of a
+/// file always gets the same options as the first one with the same offset.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Read {
+    /// The model input (index into `Project::inputs`) this `-i` opens.
+    input: usize,
+    /// The sync offset applied to this read, in integer milliseconds.
+    offset_ms: i64,
+    /// Whether this read carries only the subtitles of a (file, offset) group
+    /// that also supplies video or audio. ffmpeg (7+) holds back every *other*
+    /// input while a subtitle stream waits through a long gap, so the tracks
+    /// from those inputs get stored far from their video and players freeze.
+    /// Reading the subtitles from their own `-i` keeps that wait off the
+    /// video's input. Measured on ffmpeg 9.0.1; it is scheduling behaviour,
+    /// not a documented guarantee, which is why runs are checked afterwards.
+    subs: bool,
+}
+
 /// Which `-i`s the command opens, and which one each live stream is mapped from.
 ///
 /// ffmpeg's `-itsoffset` shifts a whole input, so a stream whose offset differs
 /// from the rest of its file is read from a second `-i` of the same file that
-/// carries that offset. Every model input keeps its own `-i` at its own index
-/// first — input 0 stays first, which is where ffmpeg takes chapters and global
-/// metadata from — and the extra reads follow, one per distinct (file, offset).
+/// carries that offset. When the command reads more than one (file, offset)
+/// group, subtitles that share a group with video or audio move to a read of
+/// their own too (see `Read::subs`). A single-group command (a plain remux of
+/// one file) is read in file order and can't misinterleave, so it keeps one `-i`.
+///
+/// Every model input keeps its own `-i` at its own index first — input 0 stays
+/// first, which is where ffmpeg takes chapters and global metadata from, and
+/// attachments are never split off it — and the extra reads follow.
 struct InputPlan {
-    /// `(model input index, offset in ms)` for each `-i`, in argv order.
-    inputs: Vec<(usize, i64)>,
+    /// Each `-i`, in argv order.
+    inputs: Vec<Read>,
     /// For each live stream (in output order), the argv `-i` index it maps from.
     map_from: Vec<usize>,
 }
@@ -100,22 +131,35 @@ struct InputPlan {
 impl InputPlan {
     /// Plan the inputs for `live`, the project's mapped streams in output order.
     fn new(project: &Project, live: &[&OutStream]) -> Self {
-        // A model input's own `-i` takes the offset of its first live stream, so
-        // a single shifted track (an added `.srt`) needs no second read. The
-        // primary keeps 0: shifting it would shift chapters and every other track.
-        let base = |k: usize| -> i64 {
-            if k == 0 {
-                return 0;
-            }
-            live.iter()
-                .find(|s| s.source.input == k)
-                .map_or(0, |s| s.offset_ms())
+        let group = |s: &OutStream| (s.source.input, s.offset_ms());
+        let split = live.iter().map(|s| group(s)).collect::<HashSet<_>>().len() > 1;
+        let read_of = |s: &OutStream| -> Read {
+            let (input, offset_ms) = group(s);
+            let subs = split
+                && s.source.kind == Kind::Subtitle
+                && live.iter().any(|o| {
+                    group(o) == (input, offset_ms) && matches!(o.source.kind, Kind::Video | Kind::Audio)
+                });
+            Read { input, offset_ms, subs }
         };
-        let mut inputs: Vec<(usize, i64)> = (0..project.inputs.len()).map(|k| (k, base(k))).collect();
+        // A model input's own `-i` takes the read of its first live non-split
+        // stream, so a single shifted track (an added `.srt`) needs no second
+        // read. The primary keeps offset 0: shifting it would shift chapters and
+        // every other track.
+        let base = |k: usize| -> Read {
+            let own = Read { input: k, offset_ms: 0, subs: false };
+            if k == 0 {
+                return own;
+            }
+            let mut reads = live.iter().filter(|s| s.source.input == k).map(|s| read_of(s));
+            let first = reads.clone().next();
+            reads.find(|r| !r.subs).or(first).unwrap_or(own)
+        };
+        let mut inputs: Vec<Read> = (0..project.inputs.len()).map(base).collect();
         let map_from = live
             .iter()
             .map(|s| {
-                let key = (s.source.input, s.offset_ms());
+                let key = read_of(s);
                 if inputs[s.source.input] == key {
                     return s.source.input;
                 }
@@ -138,6 +182,14 @@ impl Project {
     /// the run layer after an existence check, not baked into the command here.
     pub fn to_args(&self) -> Vec<String> {
         self.to_args_windowed(None)
+    }
+
+    /// How many `-i`s the output's streams are mapped from. More than one is
+    /// when ffmpeg interleaves inputs against each other, which is what the
+    /// check after a run (`check::needed`) looks out for.
+    pub fn read_count(&self) -> usize {
+        let live: Vec<&OutStream> = self.streams.iter().filter(|s| !s.removed).collect();
+        InputPlan::new(self, &live).map_from.iter().collect::<HashSet<_>>().len()
     }
 
     /// The argv for a short preview clip: this project's exact command, cut to
@@ -180,7 +232,7 @@ impl Project {
         // Offsets are integer milliseconds so tiny float noise never emits a
         // spurious one, and format with a fixed `.` decimal (locale-independent,
         // no `1e-1` forms).
-        for &(input, offset_ms) in &plan.inputs {
+        for &Read { input, offset_ms, .. } in &plan.inputs {
             let offset = offset_ms as f64 / 1000.0;
             // A preview seeks this input to `start - offset`, clamped at 0; only
             // the part the clamp couldn't absorb is left for `-itsoffset`.
@@ -754,12 +806,128 @@ mod tests {
     fn one_extra_read_per_distinct_offset() {
         let mut p = movie();
         p.streams[1].offset_secs = -0.5;
-        p.streams[3].offset_secs = -0.5;
-        p.streams[2].offset_secs = 0.25;
+        p.streams[2].offset_secs = -0.5;
+        p.streams[3].offset_secs = 0.25;
         let args = p.to_args();
         assert_eq!(values_after(&args, "-itsoffset"), ["-0.500", "0.250"]);
         assert_eq!(values_after(&args, "-i").len(), 3);
-        assert_eq!(values_after(&args, "-map"), ["0:0", "1:1", "2:2", "1:3"]);
+        assert_eq!(values_after(&args, "-map"), ["0:0", "1:1", "1:2", "2:3"]);
+    }
+
+    /// A subtitle sharing a shifted read with an audio track gets its own read
+    /// with the same offset, so its gaps can't hold that audio back.
+    #[test]
+    fn subtitle_in_a_shifted_read_with_audio_is_split_off() {
+        let mut p = movie();
+        p.streams[1].offset_secs = -0.5;
+        p.streams[3].offset_secs = -0.5;
+        let args = p.to_args();
+        assert_eq!(values_after(&args, "-itsoffset"), ["-0.500", "-0.500"]);
+        assert_eq!(values_after(&args, "-map"), ["0:0", "1:1", "0:2", "2:3"]);
+    }
+
+    // --- subtitles get their own read (interleaving) --------------------------
+
+    /// The film (video, audio, a subtitle) plus a dub `.m4a` as the second input.
+    fn film_and_dub() -> Project {
+        project(
+            &["film.mkv", "dub.m4a"],
+            vec![
+                keep(src(0, 0, Kind::Video, "h264"), Meta::default()),
+                keep(src(0, 1, Kind::Audio, "aac"), lang("eng")),
+                keep(src(1, 0, Kind::Audio, "aac"), lang("por")),
+                keep(src(0, 2, Kind::Subtitle, "subrip"), lang("eng")),
+            ],
+        )
+    }
+
+    /// Handoff case A → B: the film's subtitles are mapped from a second read of
+    /// the film, after the model inputs, and output order is unchanged.
+    #[test]
+    fn film_subtitles_move_to_a_second_read_when_a_file_is_added() {
+        let args = film_and_dub().to_args();
+        assert_eq!(values_after(&args, "-i"), ["film.mkv", "dub.m4a", "film.mkv"]);
+        assert_eq!(values_after(&args, "-map"), ["0:0", "0:1", "1:0", "2:2"]);
+        // Output-side specifiers still count by output order.
+        assert_eq!(values_after(&args, "-metadata:s:s:0"), ["language=eng"]);
+        assert_eq!(values_after(&args, "-metadata:s:a:1"), ["language=por"]);
+    }
+
+    /// Handoff case C → D: an added file that carries audio *and* subtitles gets
+    /// a second read for its subtitles too.
+    #[test]
+    fn added_file_with_audio_and_subtitles_is_split_too() {
+        let p = project(
+            &["film.mkv", "dubsubs.mkv"],
+            vec![
+                keep(src(0, 0, Kind::Video, "h264"), Meta::default()),
+                keep(src(0, 1, Kind::Audio, "aac"), lang("eng")),
+                keep(src(1, 0, Kind::Audio, "aac"), lang("por")),
+                keep(src(1, 1, Kind::Subtitle, "subrip"), lang("por")),
+            ],
+        );
+        let args = p.to_args();
+        assert_eq!(values_after(&args, "-i"), ["film.mkv", "dubsubs.mkv", "dubsubs.mkv"]);
+        assert_eq!(values_after(&args, "-map"), ["0:0", "0:1", "1:0", "2:1"]);
+    }
+
+    /// When an added file's first mapped track is its subtitle, the file's own
+    /// `-i` still carries its audio and the subtitle takes the extra read.
+    #[test]
+    fn added_file_keeps_its_audio_on_its_own_read() {
+        let p = project(
+            &["film.mkv", "dubsubs.mkv"],
+            vec![
+                keep(src(0, 0, Kind::Video, "h264"), Meta::default()),
+                keep(src(1, 1, Kind::Subtitle, "subrip"), lang("por")),
+                keep(src(1, 0, Kind::Audio, "aac"), lang("por")),
+            ],
+        );
+        let args = p.to_args();
+        assert_eq!(values_after(&args, "-i"), ["film.mkv", "dubsubs.mkv", "dubsubs.mkv"]);
+        assert_eq!(values_after(&args, "-map"), ["0:0", "2:1", "1:0"]);
+    }
+
+    /// A plain remux of one file is read in file order and can't misinterleave,
+    /// so it isn't read twice.
+    #[test]
+    fn single_file_remux_keeps_one_read() {
+        let args = movie().to_args();
+        assert_eq!(values_after(&args, "-i"), ["movie.mkv"]);
+        assert_eq!(values_after(&args, "-map"), ["0:0", "0:1", "0:2", "0:3"]);
+    }
+
+    /// An added subtitle-only file (handoff case E) is already its own input.
+    #[test]
+    fn subtitle_only_file_needs_no_extra_read() {
+        let args = synced(0.0).to_args();
+        assert_eq!(values_after(&args, "-i"), ["vid.mkv", "subs.srt"]);
+        assert_eq!(values_after(&args, "-map"), ["0:0", "1:0"]);
+    }
+
+    /// Extracting a subtitle (a one-stream project) reads the file once.
+    #[test]
+    fn extracting_a_subtitle_reads_once() {
+        let p = project(&["movie.mkv"], vec![keep(src(0, 3, Kind::Subtitle, "subrip"), lang("eng"))]);
+        assert_eq!(values_after(&p.to_args(), "-i"), ["movie.mkv"]);
+    }
+
+    /// Attachments (fonts) stay on the film's own read, mapped once.
+    #[test]
+    fn attachments_stay_on_the_first_read() {
+        let mut p = film_and_dub();
+        p.streams.push(keep(src(0, 3, Kind::Attachment, "ttf"), Meta::default()));
+        let args = p.to_args();
+        assert_eq!(values_after(&args, "-map"), ["0:0", "0:1", "1:0", "2:2", "0:3"]);
+    }
+
+    /// The split-off read gets the same input options as the read it came
+    /// from: a preview seeks it to the same point.
+    #[test]
+    fn preview_seeks_the_subtitle_read_like_the_film() {
+        let args = film_and_dub().preview_args(60.0, 30.0, Path::new("prev.mkv"));
+        assert_eq!(input_seeks(&args), ["60.000", "60.000", "60.000"]);
+        assert_eq!(values_after(&args, "-map"), ["0:0", "0:1", "1:0", "2:2"]);
     }
 
     /// A removed shifted track doesn't cause an extra read.
