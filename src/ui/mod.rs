@@ -40,6 +40,7 @@ mod inspector;
 mod load;
 mod runbar;
 mod selection;
+mod settings;
 mod sources;
 mod table;
 mod undo;
@@ -229,11 +230,15 @@ pub struct InterlaceApp {
 }
 
 impl InterlaceApp {
-    /// The app as eframe starts it: Midnight theme and fonts installed, binaries
-    /// detected, and preview clips from earlier sessions swept.
+    /// The app as eframe starts it: Midnight theme and fonts installed, saved
+    /// settings restored, binaries detected, and preview clips from earlier
+    /// sessions swept.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx, true);
         let mut app = Self::empty();
+        if let Some(saved) = cc.storage.and_then(settings::Settings::load) {
+            saved.apply(&mut app); // before detection, so it checks the saved paths
+        }
         app.recheck_binaries(); // detect ffmpeg/ffprobe up front
         crate::preview::sweep_temp(); // clips left over from earlier sessions
         app
@@ -947,6 +952,11 @@ impl eframe::App for InterlaceApp {
     /// @see more info in eframe's `App::ui`.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render(ui);
+    }
+
+    /// @see more info in eframe's `App::save`.
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        settings::Settings::of(self).store(storage);
     }
 }
 

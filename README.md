@@ -66,6 +66,9 @@ interlace calls `ffmpeg` and `ffprobe` -- it does **not** bundle them.
 Settings shows the detected version (or a clear error) for each. If ffmpeg
 can't be found, a banner says so and links straight to Settings.
 
+interlace remembers those paths, the preview length, and the window's size,
+position and panel sizes between sessions, in `%APPDATA%\interlace\data\app.ron`.
+
 ## Usage
 
 1. Launch `interlace.exe`, or run `interlace <file>`, or drop a video on the

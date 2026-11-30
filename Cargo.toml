@@ -7,7 +7,8 @@ authors = ["Vicente Danzmann"]
 readme = "README.md"
 
 [dependencies]
-eframe = "0.35.0"
+# `persistence` saves the settings (`ui/settings.rs`) plus window and panel sizes.
+eframe = { version = "0.35.0", features = ["persistence"] }
 egui = "0.35"
 # Phosphor icon font (MIT); 0.13 is the release built against egui 0.35.
 egui-phosphor = "0.13"
