@@ -15,6 +15,13 @@ egui-phosphor = "0.13"
 rfd = "0.17.2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
+# The window's native handle, which eframe's `Frame` hands out; the taskbar
+# progress (`ui/taskbar.rs`) needs it. Already in the tree through winit.
+raw-window-handle = "0.6"
+
+# Taskbar progress (`ui/taskbar.rs`) talks to the shell's `ITaskbarList3`.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 
 # Embeds the app icon and version metadata into the .exe on Windows.
 [build-dependencies]

@@ -46,6 +46,7 @@ mod selection;
 mod settings;
 mod sources;
 mod table;
+mod taskbar;
 mod tune;
 mod undo;
 pub(crate) mod theme;
@@ -241,6 +242,8 @@ pub struct InterlaceApp {
     /// The window title last sent to the viewport, so a new one is sent only
     /// when the file changes rather than every frame.
     window_title: String,
+    /// The run's progress on the taskbar button (Windows).
+    taskbar: taskbar::Taskbar,
 }
 
 /// The window title with no file open; `main.rs` starts the window with it.
@@ -297,6 +300,7 @@ impl InterlaceApp {
             drop_area: egui::Rect::NOTHING,
             loading: None,
             window_title: APP_TITLE.into(),
+            taskbar: taskbar::Taskbar::default(),
         }
     }
 
@@ -1031,8 +1035,11 @@ impl Drop for InterlaceApp {
 
 impl eframe::App for InterlaceApp {
     /// @see more info in eframe's `App::ui`.
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.render(ui);
+        // Here rather than in `render`: it needs the window, which tests lack.
+        let focused = ui.ctx().input(|i| i.focused);
+        self.taskbar.update(frame, &self.run_state, focused);
     }
 
     /// @see more info in eframe's `App::save`.

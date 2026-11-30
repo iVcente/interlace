@@ -1635,9 +1635,11 @@ dependencies = [
  "egui-wgpu",
  "egui_kittest",
  "image",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
+ "windows",
  "winresource",
 ]
 
