@@ -30,6 +30,9 @@
 //! could misinterleave is checked afterwards in the same slot (`check.rs`); if
 //! the check finds bad stretches, the run card says which track and where, and
 //! offers Remux again with `-max_interleave_delta 0` (`remux_again`).
+//!
+//! A selected audio or subtitle track can also be opened in mpv (`tune`), whose
+//! delay then stays in step with the track's SYNC OFFSET both ways.
 
 mod command;
 mod cues;
@@ -43,6 +46,7 @@ mod selection;
 mod settings;
 mod sources;
 mod table;
+mod tune;
 mod undo;
 pub(crate) mod theme;
 mod widgets;
@@ -196,6 +200,13 @@ pub struct InterlaceApp {
     /// legible error). `Ok("")` means "not yet checked" (the test default).
     pub(crate) ffmpeg_status: Result<String, String>,
     pub(crate) ffprobe_status: Result<String, String>,
+    /// The mpv binary, for Tune in mpv: a bare name resolved via PATH, or a full path.
+    pub(crate) mpv: String,
+    /// The last `mpv -version` result, as `ffmpeg_status`. mpv is optional, so
+    /// an error here only disables Tune in mpv.
+    pub(crate) mpv_status: Result<String, String>,
+    /// The mpv session tuning one stream's offset, if one is open.
+    pub(crate) tuning: Option<tune::Tuning>,
     /// Whether the settings window is open.
     pub(crate) show_settings: bool,
     /// Whether the command card (a resizable panel under the table) is shown.
@@ -264,6 +275,9 @@ impl InterlaceApp {
             ffmpeg: "ffmpeg".into(),
             ffmpeg_status: Ok(String::new()),
             ffprobe_status: Ok(String::new()),
+            mpv: "mpv".into(),
+            mpv_status: Ok(String::new()),
+            tuning: None,
             show_settings: false,
             show_command: false,
             prev_show_command: false,
@@ -279,11 +293,28 @@ impl InterlaceApp {
         }
     }
 
-    /// Re-probe both binaries and cache their status (called at startup and from
+    /// Re-probe the binaries and cache their status (called at startup and from
     /// the settings "Re-check" button after an override path is edited).
+    ///
+    /// PATH is re-read from the system first, so a binary installed while
+    /// interlace is open (say with the winget command Settings offers) is found
+    /// without a restart. mpv's installers often don't touch PATH at all, so a
+    /// bare `mpv` that PATH can't find is also looked for where they put it.
     pub(crate) fn recheck_binaries(&mut self) {
+        run::refresh_path();
         self.ffmpeg_status = run::version(&self.ffmpeg);
         self.ffprobe_status = run::version(&self.ffprobe);
+        self.mpv_status = run::version(&self.mpv);
+        if self.mpv_status.is_err()
+            && self.mpv == "mpv"
+            && let Some(found) = run::mpv_install_locations().into_iter().find(|p| p.is_file())
+        {
+            let found = found.display().to_string();
+            if let Ok(version) = run::version(&found) {
+                self.mpv = found;
+                self.mpv_status = Ok(version);
+            }
+        }
     }
 
     /// The first missing binary as `(name, configured path, error)`, if any.
@@ -669,6 +700,7 @@ impl InterlaceApp {
         self.poll_run(ui.ctx());
         load::poll(ui.ctx(), self);
         cues::poll(ui.ctx(), self);
+        tune::poll(ui.ctx(), self);
         self.update_preview_picks();
 
         // Files dropped onto the window this frame. Entries without a path (web
@@ -888,8 +920,9 @@ impl InterlaceApp {
         }
     }
 
-    /// The settings window: editable ffmpeg/ffprobe paths, their detected
-    /// version (or error), and a button to re-probe after editing.
+    /// The settings window: editable ffmpeg/ffprobe/mpv paths, their detected
+    /// version (or error), install help for a missing one, and a button to
+    /// re-probe after editing or installing.
     fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
             return;
@@ -923,7 +956,21 @@ impl InterlaceApp {
                         ui.label("");
                         binary_status(ui, &self.ffprobe_status);
                         ui.end_row();
+
+                        ui.label("mpv");
+                        ui.add(egui::TextEdit::singleline(&mut self.mpv).desired_width(300.0));
+                        ui.end_row();
+                        ui.label("");
+                        binary_status(ui, &self.mpv_status);
+                        ui.end_row();
                     });
+                widgets::helper(ui, "mpv is optional: it's only used by Tune in mpv.");
+                if self.ffmpeg_status.is_err() || self.ffprobe_status.is_err() {
+                    install_help(ui, &FFMPEG_INSTALL);
+                }
+                if self.mpv_status.is_err() {
+                    install_help(ui, &MPV_INSTALL);
+                }
                 ui.add_space(6.0);
                 recheck = ui
                     .add(widgets::button(widgets::with_icon(icon::ARROW_CLOCKWISE, "Re-check")))
@@ -1081,6 +1128,53 @@ fn inspector_max_width(window_width: f32) -> f32 {
 }
 
 /// A binary's last probe result in Settings: version, error, or "not checked".
+/// How to get one of the binaries interlace calls, for Settings to offer when
+/// it's missing.
+struct Install {
+    /// What gets installed, as the heading names it.
+    name: &'static str,
+    /// The winget command, which Windows 10 and 11 ship with.
+    winget: &'static str,
+    /// The project's own download page, for any platform.
+    page: &'static str,
+}
+
+/// ffmpeg and ffprobe come in one package. The essentials build has every
+/// codec interlace offers and is a third of the full build's size.
+const FFMPEG_INSTALL: Install = Install {
+    name: "ffmpeg and ffprobe",
+    winget: "winget install -e --id Gyan.FFmpeg.Essentials",
+    page: "https://ffmpeg.org/download.html",
+};
+
+/// The winget package installs to Program Files without touching PATH, which
+/// `recheck_binaries` covers by looking there.
+const MPV_INSTALL: Install = Install {
+    name: "mpv",
+    winget: "winget install -e --id shinchiro.mpv",
+    page: "https://mpv.io/installation/",
+};
+
+/// A missing binary's install help: the winget command with a Copy button,
+/// the download page, and a reminder that Re-check finds it afterwards.
+fn install_help(ui: &mut egui::Ui, install: &Install) {
+    ui.add_space(10.0);
+    widgets::section_label(ui, &format!("GET {}", install.name.to_uppercase()));
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(install.winget).font(egui::FontId::monospace(12.0)).color(theme::TEXT));
+        if ui.add(widgets::button(widgets::with_icon(icon::COPY, "Copy"))).on_hover_text("Copy the command").clicked() {
+            ui.ctx().copy_text(install.winget.into());
+        }
+    });
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        widgets::helper(ui, "Paste it into a terminal, then press Re-check. Or");
+        ui.hyperlink_to(widgets::with_icon(icon::ARROW_SQUARE_OUT, "download it"), install.page);
+    });
+}
+
 fn binary_status(ui: &mut egui::Ui, status: &Result<String, String>) {
     ui.horizontal(|ui| {
         ui.set_max_width(300.0);
@@ -1224,6 +1318,41 @@ mod tests {
         app.project = Some(demo_project());
         app.selection.set_single(1);
         app
+    }
+
+    /// A note under SYNC OFFSET (here the "reads the file once more" one) only
+    /// lifts the row by its own height. It once claimed all the height of the
+    /// bottom-up footer and pushed the row up over the header, hiding the sections.
+    #[test]
+    fn offset_note_only_lifts_sync_offset_by_its_height() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+
+        let mut harness = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).with_max_steps(1).build_ui_state(
+            |ui, (app, ready): &mut (InterlaceApp, bool)| {
+                if *ready {
+                    app.render(ui);
+                } else {
+                    theme::install(ui.ctx(), false);
+                    *ready = true;
+                }
+            },
+            (app_with_demo(), false),
+        );
+        harness.state_mut().0.selection.set_single(2); // a subtitle inside the main file
+        harness.step();
+        harness.step();
+        let top = |h: &Harness<(InterlaceApp, bool)>, label: &str| {
+            h.query_all_by(|n| n.value().as_deref() == Some(label)).next().expect(label).rect().min.y
+        };
+        let (sync, tags) = (top(&harness, "SYNC OFFSET"), top(&harness, "TAGS"));
+
+        harness.state_mut().0.project.as_mut().unwrap().streams[2].offset_secs = -1.5;
+        harness.step();
+        harness.step();
+        let lifted = sync - top(&harness, "SYNC OFFSET");
+        assert!((10.0..40.0).contains(&lifted), "SYNC OFFSET moved up {lifted} px for one note line");
+        assert_eq!(top(&harness, "TAGS"), tags, "the sections stay put");
     }
 
     /// The harness keeps a live AccessKit tree, as a screen reader does, and

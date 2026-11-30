@@ -16,6 +16,7 @@ mod args;
 mod check;
 mod extract;
 mod model;
+mod mpv;
 mod preview;
 mod probe;
 mod run;

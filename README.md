@@ -24,6 +24,11 @@ your streams in seconds without re-encoding. Only audio conversion re-encodes.
 
 - **Sync offset** on any audio or subtitle track, whether it came from another
   file or lives inside the video: nudge it in 0.05 s steps until it lines up.
+- **Tune in mpv**: the play button beside the offset opens the film in
+  [mpv](https://mpv.io) with that track selected, starting at the preview start
+  time. Changes go both ways while it's open: the stepper moves the track in
+  mpv, and mpv's own keys (Ctrl + / Ctrl − for audio, z / x for subtitles) move
+  the offset here. Clicking a cue jumps mpv there.
 - **Subtitle cues**: list a text subtitle's lines with their times (offset
   included), filter them, and click one to jump the preview there.
 - **Preview clips**: render 10, 30 or 60 seconds of the real output from any
@@ -63,10 +68,15 @@ interlace calls `ffmpeg` and `ffprobe` -- it does **not** bundle them.
 - Install a recent ffmpeg build and put `ffmpeg`/`ffprobe` on your `PATH`, or
 - Open **Settings** (the gear button) and point it at your binaries directly.
 
-Settings shows the detected version (or a clear error) for each. If ffmpeg
-can't be found, a banner says so and links straight to Settings.
+[mpv](https://mpv.io) is optional: only **Tune in mpv** needs it. interlace looks
+for it on `PATH` and where its Windows installer puts it.
 
-interlace remembers those paths, the preview length, and the window's size,
+Settings shows the detected version (or a clear error) for each. For a missing
+one it offers the winget command to install it (with a Copy button) and a link
+to its download page; after installing, **Re-check** finds it without a restart.
+If ffmpeg can't be found, a banner says so and links straight to Settings.
+
+interlace remembers those paths (mpv's too), the preview length, and the window's size,
 position and panel sizes between sessions, in `%APPDATA%\interlace\data\app.ron`.
 
 ## Usage

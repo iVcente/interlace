@@ -16,6 +16,7 @@
 use crate::check;
 use crate::model::Project;
 use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -298,10 +299,101 @@ fn spawn(
     Ok(RunHandle { rx, child: Some(child), cancelled })
 }
 
+/// Make this process's PATH what a freshly started program would get: the
+/// system PATH followed by the user's, as stored in the registry, with
+/// `%VARIABLES%` expanded. A program keeps the PATH it was started with, so
+/// without this a binary installed while interlace is open stays invisible
+/// until a restart. Folders that no longer exist are kept, as Windows keeps
+/// them; lookups skip them. Leaves PATH alone if the registry can't be read.
+#[cfg(windows)]
+pub fn refresh_path() {
+    const SYSTEM: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+    const USER: &str = r"HKCU\Environment";
+    let parts: Vec<String> = [SYSTEM, USER].iter().filter_map(|key| registry_path(key)).collect();
+    if parts.is_empty() {
+        return;
+    }
+    let path = expand_env(&parts.join(";"));
+    // SAFETY: on Windows, std serializes its environment access with a lock,
+    // and the variable is only read by `Command` spawns; nothing here holds a
+    // pointer into the environment across this call.
+    unsafe { std::env::set_var("PATH", path) };
+}
+
+#[cfg(not(windows))]
+pub fn refresh_path() {}
+
+/// The `Path` value under registry key `key`, read with `reg query` (no
+/// registry crate for one value), unexpanded.
+#[cfg(windows)]
+fn registry_path(key: &str) -> Option<String> {
+    let mut cmd = Command::new("reg");
+    cmd.args(["query", key, "/v", "Path"]).stdin(Stdio::null()).stderr(Stdio::null());
+    no_window(&mut cmd);
+    let output = cmd.output().ok().filter(|o| o.status.success())?;
+    parse_reg_value(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The data of the `Path` line in `reg query` output:
+/// `    Path    REG_EXPAND_SZ    C:\a;C:\b`.
+fn parse_reg_value(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix("Path")?.trim_start();
+        let rest = rest.strip_prefix("REG_EXPAND_SZ").or_else(|| rest.strip_prefix("REG_SZ"))?;
+        Some(rest.trim().to_string())
+    })
+}
+
+/// Expand `%NAME%` references from this process's environment. An unknown
+/// name is left as written, as Windows does.
+#[cfg(any(windows, test))]
+fn expand_env(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) if end > 0 => {
+                let name = &after[..end];
+                match std::env::var(name) {
+                    Ok(value) => out.push_str(&value),
+                    Err(_) => out.push_str(&rest[start..start + end + 2]),
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Where mpv's Windows installers put `mpv.exe` without adding it to PATH, for
+/// a bare `mpv` that PATH doesn't find. The winget package (`shinchiro.mpv`)
+/// installs to `Program Files\MPV Player`.
+pub fn mpv_install_locations() -> Vec<PathBuf> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let mut dirs: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(|v| std::env::var_os(v))
+        .flat_map(|root| [PathBuf::from(&root).join("MPV Player"), PathBuf::from(&root).join("mpv")])
+        .collect();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join("Programs").join("mpv"));
+    }
+    dirs.into_iter().map(|d| d.join("mpv.exe")).collect()
+}
+
 /// Probe a binary by running `<program> -version`, returning its first line
 /// (e.g. `ffmpeg version 8.1 …`) on success or a legible error if it can't be
-/// launched or exits non-zero. Used at startup to detect ffmpeg/ffprobe and to
-/// validate a user-supplied override path.
+/// launched or exits non-zero. Used at startup to detect ffmpeg/ffprobe/mpv and to
+/// validate a user-supplied override path (mpv takes `-version` too).
 pub fn version(program: &str) -> Result<String, String> {
     let mut cmd = Command::new(program);
     cmd.arg("-version")
@@ -480,6 +572,22 @@ pub(crate) fn no_window(_cmd: &mut Command) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_path_line_of_reg_query_output() {
+        let out = "\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    %USERPROFILE%\\bin;C:\\x\r\n\r\n";
+        assert_eq!(parse_reg_value(out).as_deref(), Some(r"%USERPROFILE%\bin;C:\x"));
+        assert_eq!(parse_reg_value(r"    Path    REG_SZ    C:\y").as_deref(), Some(r"C:\y"));
+        assert_eq!(parse_reg_value("    PathExt    REG_SZ    .COM"), None);
+    }
+
+    #[test]
+    fn expands_known_variables_and_keeps_unknown_ones() {
+        let path = std::env::var("PATH").unwrap();
+        assert_eq!(expand_env(r"%PATH%;C:\a"), format!(r"{path};C:\a"));
+        assert_eq!(expand_env(r"%NO_SUCH_VAR_INTERLACE%\bin"), r"%NO_SUCH_VAR_INTERLACE%\bin");
+        assert_eq!(expand_env("50% off"), "50% off");
+    }
     use std::io::Cursor;
 
     /// Remux again's `-max_interleave_delta 0` is an output option: it sits

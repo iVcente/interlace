@@ -6,8 +6,8 @@
 //! on Windows). That file also keeps egui's memory, so the window's size and
 //! position and the dragged panel sizes come back too, at no cost here.
 //!
-//! Only choices the user made on purpose are saved: the binary paths and the
-//! preview length. Session state (the project, selection, cue views) is not.
+//! Only choices the user made on purpose are saved: the binary paths (ffmpeg,
+//! ffprobe, mpv) and the preview length. Session state (the project, selection, cue views) is not.
 //! Everything is one `Settings` value under one key, with `#[serde(default)]`,
 //! so a file written by an older or newer version still loads: missing fields
 //! take their defaults and unknown ones are ignored.
@@ -26,21 +26,29 @@ pub(crate) struct Settings {
     pub(crate) ffmpeg: String,
     /// The ffprobe binary, as `ffmpeg`.
     pub(crate) ffprobe: String,
+    /// The mpv binary, as `ffmpeg`. Detection may replace a bare `mpv` with the
+    /// full path it found, which is then what's saved.
+    pub(crate) mpv: String,
     /// The preview clip's length in seconds, one of `preview::LENGTHS`.
     pub(crate) preview_len: f64,
 }
 
 impl Default for Settings {
-    /// What a first start uses: both binaries from PATH, 30 s previews.
+    /// What a first start uses: every binary from PATH, 30 s previews.
     fn default() -> Self {
-        Self { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into(), preview_len: 30.0 }
+        Self { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into(), mpv: "mpv".into(), preview_len: 30.0 }
     }
 }
 
 impl Settings {
     /// The app's current settings, as `save` writes them.
     pub(crate) fn of(app: &InterlaceApp) -> Self {
-        Self { ffmpeg: app.ffmpeg.clone(), ffprobe: app.ffprobe.clone(), preview_len: app.preview_len }
+        Self {
+            ffmpeg: app.ffmpeg.clone(),
+            ffprobe: app.ffprobe.clone(),
+            mpv: app.mpv.clone(),
+            preview_len: app.preview_len,
+        }
     }
 
     /// Put these settings into `app`. A value the UI can't show or use falls back
@@ -52,6 +60,7 @@ impl Settings {
         let or_default = |value: String, fallback: String| if value.trim().is_empty() { fallback } else { value };
         app.ffmpeg = or_default(self.ffmpeg, default.ffmpeg);
         app.ffprobe = or_default(self.ffprobe, default.ffprobe);
+        app.mpv = or_default(self.mpv, default.mpv);
         app.preview_len =
             if crate::preview::LENGTHS.contains(&self.preview_len) { self.preview_len } else { default.preview_len };
     }
@@ -103,6 +112,7 @@ mod tests {
         let mut app = InterlaceApp::empty();
         app.ffmpeg = r"C:\tools\ffmpeg\bin\ffmpeg.exe".into();
         app.ffprobe = r"C:\tools\ffmpeg\bin\ffprobe.exe".into();
+        app.mpv = r"C:\Program Files\MPV Player\mpv.exe".into();
         app.preview_len = 60.0;
 
         let mut storage = MemStorage::default();
@@ -112,6 +122,7 @@ mod tests {
         Settings::load(&storage).expect("saved").apply(&mut restored);
         assert_eq!(restored.ffmpeg, app.ffmpeg);
         assert_eq!(restored.ffprobe, app.ffprobe);
+        assert_eq!(restored.mpv, app.mpv);
         assert_eq!(restored.preview_len, 60.0);
     }
 
@@ -128,15 +139,17 @@ mod tests {
         let loaded = Settings::load(&storage).expect("partial settings load");
         assert_eq!(loaded.ffmpeg, r"D:\ff\ffmpeg.exe");
         assert_eq!(loaded.ffprobe, "ffprobe");
+        assert_eq!(loaded.mpv, "mpv");
         assert_eq!(loaded.preview_len, 30.0);
     }
 
     #[test]
     fn unusable_values_fall_back_to_defaults() {
         let mut app = InterlaceApp::empty();
-        Settings { ffmpeg: "  ".into(), ffprobe: String::new(), preview_len: 45.0 }.apply(&mut app);
+        Settings { ffmpeg: "  ".into(), ffprobe: String::new(), mpv: String::new(), preview_len: 45.0 }.apply(&mut app);
         assert_eq!(app.ffmpeg, "ffmpeg");
         assert_eq!(app.ffprobe, "ffprobe");
+        assert_eq!(app.mpv, "mpv");
         assert_eq!(app.preview_len, 30.0);
     }
 }

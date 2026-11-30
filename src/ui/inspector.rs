@@ -97,6 +97,16 @@ struct Deferred {
     view_cues: bool,
     /// Close the cue card (the button reads "Hide cues" while it shows this stream).
     hide_cues: bool,
+    /// Open mpv on the single selected stream (`true`) or close it (`false`).
+    tune: Option<bool>,
+}
+
+/// What SYNC OFFSET's Tune in mpv button needs from outside the project.
+struct TuneButton {
+    /// Whether the selected stream is the one open in mpv.
+    live: bool,
+    /// Why mpv can't be used, if it can't (the detection error).
+    unavailable: Option<String>,
 }
 
 pub(super) fn show(ui: &mut Ui, app: &mut InterlaceApp, height: f32, wide: bool) {
@@ -106,6 +116,10 @@ pub(super) fn show(ui: &mut Ui, app: &mut InterlaceApp, height: f32, wide: bool)
     let cues_on_selected = match rows.as_slice() {
         [idx] => app.cues_show(*idx),
         _ => false,
+    };
+    let tune = TuneButton {
+        live: matches!((rows.as_slice(), app.tuning_row()), ([idx], Some(t)) if *idx == t),
+        unavailable: app.mpv_status.as_ref().err().cloned(),
     };
 
     widgets::card_fill(ui, height, Margin::same(12), |ui| {
@@ -147,7 +161,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut InterlaceApp, height: f32, wide: bool)
             });
             ui.add_space(12.0);
             ui.scope_builder(scope("inspector_offset", egui::Layout::bottom_up(egui::Align::Min)), |ui| {
-                offset_section(ui, project, &rows);
+                offset_section(ui, project, &rows, &tune, &mut deferred);
             });
             ui.scope_builder(scope("inspector_sections", egui::Layout::top_down(egui::Align::Min)), |ui| {
                 egui::ScrollArea::vertical()
@@ -176,6 +190,11 @@ pub(super) fn show(ui: &mut Ui, app: &mut InterlaceApp, height: f32, wide: bool)
     }
     if deferred.close {
         app.selection.clear();
+    }
+    match (deferred.tune, rows.as_slice()) {
+        (Some(true), [idx]) => app.start_tuning(*idx),
+        (Some(false), _) => app.stop_tuning(),
+        _ => {}
     }
     if deferred.hide_cues {
         app.close_cues();
@@ -647,20 +666,22 @@ fn set_codec(stream: &mut OutStream, codec: &str) {
 /// added file or already inside the main file. Video isn't offered: it's the
 /// clock everything else syncs against. A shifted track inside the main file
 /// costs a second read of that file during the run (see `args.rs`), so a note
-/// says so.
-fn offset_section(ui: &mut Ui, project: &mut Project, rows: &[usize]) {
+/// says so. The row ends with Tune in mpv (`tune.rs`), lit while this stream is
+/// open there, with a line saying which mpv keys change it.
+fn offset_section(ui: &mut Ui, project: &mut Project, rows: &[usize], tune: &TuneButton, deferred: &mut Deferred) {
     let [idx] = rows else { return };
     let stream = &mut project.streams[*idx];
     if !matches!(stream.source.kind, Kind::Audio | Kind::Subtitle) {
         return;
     }
     // Drawn into a bottom-up layout, so from the last line to the first.
+    if tune.live {
+        let keys = if stream.source.kind == Kind::Audio { "Ctrl + and Ctrl −" } else { "z and x" };
+        note(ui, icon::MONITOR_PLAY, theme::ACCENT, &format!("Live in mpv: {keys} there change it here too."));
+        ui.add_space(4.0);
+    }
     if stream.source.input == 0 && stream.has_offset() {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(RichText::new(icon::INFO).size(13.0).color(theme::CHANGE_OFFSET));
-            helper(ui, "The run reads the file once more to shift just this track.");
-        });
+        note(ui, icon::INFO, theme::CHANGE_OFFSET, "The run reads the file once more to shift just this track.");
         ui.add_space(4.0);
     }
     // One row, with the buttons' tooltips saying what ± do: beside the cue card
@@ -670,9 +691,32 @@ fn offset_section(ui: &mut Ui, project: &mut Project, rows: &[usize]) {
         ui.add_space(4.0);
         ui.add_enabled_ui(!stream.removed, |ui| {
             widgets::offset_stepper(ui, &mut stream.offset_secs);
+            let size = vec2(26.0, 24.0);
+            let resp = ui.add_enabled_ui(tune.unavailable.is_none(), |ui| {
+                let hover = if tune.live { "Close mpv" } else { "Tune live in mpv: play the film with this track" };
+                widgets::icon_button(ui, icon::MONITOR_PLAY, size, tune.live, hover)
+            });
+            let resp = match &tune.unavailable {
+                Some(why) => resp.inner.on_disabled_hover_text(format!("mpv isn't available ({why}). See Settings.")),
+                None => resp.inner,
+            };
+            if resp.clicked() {
+                deferred.tune = Some(!tune.live);
+            }
         });
     });
     divider(ui);
+}
+
+/// A wrapping helper line led by a colored icon, as one label. SYNC OFFSET is
+/// laid out bottom-up, where `horizontal_top` would claim all the height left
+/// (it starts from the available size) and push the rows above it over the
+/// header; a single label takes exactly the height its text needs.
+fn note(ui: &mut Ui, glyph: &str, glyph_color: egui::Color32, text: &str) {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(glyph, 0.0, egui::TextFormat::simple(egui::FontId::proportional(13.0), glyph_color));
+    job.append(text, 6.0, egui::TextFormat::simple(egui::FontId::proportional(12.0), theme::WEAK));
+    ui.add(egui::Label::new(job).wrap());
 }
 
 /// STREAM DETAILS (wide windows): what's known about the source stream, as a
