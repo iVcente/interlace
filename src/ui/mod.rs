@@ -174,6 +174,10 @@ pub struct InterlaceApp {
     /// mirrors `to_args()` live); `Some` means the user has edited it, so Run
     /// executes this text verbatim instead. Reset to `None` on load or "Reset".
     pub(crate) command_edit: Option<String>,
+    /// When (in `egui` input time) the command card's Copy button last copied.
+    /// The button reads "Copied" for a moment afterwards, since putting text on
+    /// the clipboard is otherwise invisible.
+    pub(crate) command_copied_at: Option<f64>,
     /// One cue view (`cues.rs`) per stream whose cues were opened. Kept while
     /// their cards are hidden, so going back to a stream restores its card as it
     /// was without re-reading the file.
@@ -273,6 +277,7 @@ impl InterlaceApp {
             run_state: RunState::Idle,
             pending_run: None,
             command_edit: None,
+            command_copied_at: None,
             cues: Vec::new(),
             prev_cue_row: None,
             preview_picks: None,
@@ -2652,5 +2657,107 @@ mod tests {
         app.add_converted_streams(&[1]);
         app.selection.set_many([1, 2]);
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.render(ui));
+    }
+
+    /// A kittest harness over the demo project, past the theme-install frame.
+    fn demo_harness(app: InterlaceApp) -> egui_kittest::Harness<'static, (InterlaceApp, bool)> {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1440.0, 810.0))
+            .with_max_steps(1)
+            .build_ui_state(
+                |ui, (app, ready): &mut (InterlaceApp, bool)| {
+                    if *ready {
+                        app.render(ui);
+                    } else {
+                        theme::install(ui.ctx(), false);
+                        *ready = true;
+                    }
+                },
+                (app, false),
+            );
+        harness.step();
+        harness
+    }
+
+    /// Whether a widget labelled `label` (after its icon glyph) is on screen.
+    fn has_label(harness: &egui_kittest::Harness<'static, (InterlaceApp, bool)>, label: &str) -> bool {
+        use egui_kittest::kittest::Queryable;
+        let suffix = format!(" {label}");
+        harness
+            .query_all_by(|n| n.label().is_some_and(|l| l == label || l.ends_with(&suffix)))
+            .next()
+            .is_some()
+    }
+
+    /// Click the widget labelled `label` (after its icon glyph) and settle.
+    fn click_label(harness: &mut egui_kittest::Harness<'static, (InterlaceApp, bool)>, label: &str) {
+        use egui_kittest::kittest::Queryable;
+        let suffix = format!(" {label}");
+        harness
+            .query_all_by(|n| n.label().is_some_and(|l| l == label || l.ends_with(&suffix)))
+            .next()
+            .unwrap_or_else(|| panic!("no widget labelled {label:?}"))
+            .click();
+        harness.step();
+        harness.step();
+    }
+
+    /// The command card's Copy button confirms the copy by turning into
+    /// "Copied", then goes back to Copy once the moment is over.
+    #[test]
+    fn copy_button_confirms_then_resets() {
+        let mut app = app_with_demo();
+        app.show_command = true;
+        let mut harness = demo_harness(app);
+        harness.step();
+        assert!(has_label(&harness, "Copy"));
+        click_label(&mut harness, "Copy");
+        assert!(has_label(&harness, "Copied"), "the button confirms the copy");
+        assert!(!has_label(&harness, "Copy"));
+
+        // Pretend the copy happened long ago.
+        harness.state_mut().0.command_copied_at = Some(-10.0);
+        harness.step();
+        assert!(has_label(&harness, "Copy"), "the button goes back to Copy");
+    }
+
+    /// A copied audio track offers Convert in place and Add converted copy, not
+    /// codec combos; converting in place shows the settings and Stop converting,
+    /// which puts it back to a stream copy.
+    #[test]
+    fn conversion_converts_in_place_and_back() {
+        let mut harness = demo_harness(app_with_demo()); // row 1 is audio
+        harness.step();
+        assert!(has_label(&harness, "Convert in place"));
+        assert!(has_label(&harness, "Add converted copy"));
+        assert!(!has_label(&harness, "Stop converting"));
+
+        click_label(&mut harness, "Convert in place");
+        let encode = &harness.state().0.project.as_ref().unwrap().streams[1].encode;
+        assert!(matches!(encode, Encode::Audio { codec, .. } if codec == "aac"), "{encode:?}");
+        assert!(has_label(&harness, "Stop converting"));
+        assert!(!has_label(&harness, "Convert in place"));
+
+        click_label(&mut harness, "Stop converting");
+        assert!(matches!(harness.state().0.project.as_ref().unwrap().streams[1].encode, Encode::Copy));
+        assert!(has_label(&harness, "Convert in place"));
+    }
+
+    /// Add converted copy keeps the original as a copy and selects the new
+    /// sibling, which shows its settings but can't Stop converting.
+    #[test]
+    fn conversion_adds_a_converted_copy() {
+        let mut harness = demo_harness(app_with_demo());
+        harness.step();
+        let before = harness.state().0.project.as_ref().unwrap().streams.len();
+        click_label(&mut harness, "Add converted copy");
+        let app = &harness.state().0;
+        let streams = &app.project.as_ref().unwrap().streams;
+        assert_eq!(streams.len(), before + 1);
+        assert!(matches!(streams[1].encode, Encode::Copy));
+        assert!(streams[2].added && streams[2].converted());
+        assert_eq!(app.selection.single(), Some(2));
+        assert!(!has_label(&harness, "Stop converting"), "a converted sibling has no copy state");
+        assert!(!has_label(&harness, "Convert in place"));
     }
 }

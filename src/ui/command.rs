@@ -7,11 +7,17 @@
 //! executes that text verbatim (see `run::run_raw`). Reset drops back to the
 //! live view. The validation hints under the table hide while it's edited,
 //! since they describe the table, not the edited text.
+//!
+//! Copy confirms itself: for `COPIED_FOR` seconds after a click it turns green
+//! and reads "Copied", because the clipboard gives no feedback of its own.
 
 use super::widgets::{self, section_label};
 use super::{InterlaceApp, theme};
 use egui::{Margin, RichText, Stroke, vec2};
 use egui_phosphor::regular as icon;
+
+/// How long, in seconds, the Copy button reads "Copied" after a click.
+const COPIED_FOR: f64 = 1.5;
 
 /// The command card, filling the resizable bottom panel it's drawn into.
 pub(super) fn show_command(ui: &mut egui::Ui, app: &mut InterlaceApp) {
@@ -31,6 +37,8 @@ pub(super) fn show_command(ui: &mut egui::Ui, app: &mut InterlaceApp) {
     let mut reset = false;
     let mut copy = false;
     let height = ui.available_height();
+    let now = ui.input(|i| i.time);
+    let copied = app.command_copied_at.is_some_and(|t| now - t < COPIED_FOR);
 
     widgets::card_fill(ui, height, Margin::symmetric(10, 8), |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
@@ -46,7 +54,11 @@ pub(super) fn show_command(ui: &mut egui::Ui, app: &mut InterlaceApp) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().button_padding = vec2(8.0, 2.0);
                 let small = |glyph, label| widgets::button(RichText::new(widgets::with_icon(glyph, label)).size(12.0));
-                copy = ui.add(small(icon::COPY, "Copy")).on_hover_text("Copy the command").clicked();
+                copy = if copied {
+                    ui.add(copied_button()).on_hover_text("Copied to the clipboard").clicked()
+                } else {
+                    ui.add(small(icon::COPY, "Copy")).on_hover_text("Copy the command").clicked()
+                };
                 if edited {
                     reset = ui
                         .add(small(icon::ARROW_COUNTER_CLOCKWISE, "Reset"))
@@ -87,8 +99,23 @@ pub(super) fn show_command(ui: &mut egui::Ui, app: &mut InterlaceApp) {
 
     if copy {
         ui.ctx().copy_text(text);
+        app.command_copied_at = Some(now);
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(COPIED_FOR));
+    } else if let Some(t) = app.command_copied_at.filter(|_| copied) {
+        // Wake up to turn the button back once the moment is over, even if
+        // nothing else repaints meanwhile.
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((t + COPIED_FOR - now).max(0.0)));
     }
     if reset {
         app.command_edit = None;
     }
+}
+
+/// The Copy button's confirmation state: a check mark and "Copied" in the
+/// success green on a faint green fill, at the small command-card text size.
+fn copied_button() -> egui::Button<'static> {
+    let text = RichText::new(widgets::with_icon(icon::CHECK, "Copied")).size(12.0).color(theme::SUCCESS);
+    widgets::button(text)
+        .fill(theme::tint(theme::SUCCESS, 28))
+        .stroke(Stroke::new(1.0, theme::SUCCESS))
 }

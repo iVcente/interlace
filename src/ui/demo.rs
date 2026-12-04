@@ -1194,7 +1194,7 @@ fn script(rec: &mut Recorder) {
     rec.wait(0.5);
     rec.click(px(640.0, 266.0)); // the Japanese FLAC
     rec.wait(0.3);
-    rec.click_label("Keep the original, add a converted copy");
+    rec.click_label("Add converted copy");
     rec.wait(1.4);
     rec.still("s7-converted");
 

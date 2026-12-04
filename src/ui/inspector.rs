@@ -18,8 +18,9 @@
 //! exactly one.
 //!
 //! `language`/`title` map an empty field to `None` (inherit the original tag
-//! through the copy). The codec combo switches streams between `Encode::Copy`
-//! and `Encode::Audio`. Remove is *soft* for original streams: it sets
+//! through the copy). CONVERSION offers stream copies two buttons (convert in
+//! place, or add a converted copy) and converting streams their codec settings
+//! plus Stop converting. Remove is *soft* for original streams: it sets
 //! `stream.removed` (the row stays, dimmed, and `to_args()` skips it) so the
 //! change is visible and reversible via Restore. Synthetic (`added`) streams
 //! are deleted outright instead.
@@ -462,9 +463,19 @@ fn flag_checkbox(ui: &mut Ui, project: &mut Project, rows: &[usize], label: &str
     }
 }
 
-/// Audio conversion over the selection: codec, bitrate and channels combos in a
-/// three-column grid. `copy` keeps the stream as is; bitrate and channels only
-/// apply (and are only enabled) once a codec is picked.
+/// Audio conversion over the selection, as two separate states rather than a
+/// codec combo with a `copy` entry, which read as a setting to tweak rather than
+/// a decision to make:
+///
+/// - Streams that are copied as is get two actions: Convert in place (switch
+///   them to the default AAC conversion) or Add converted copy (keep them and
+///   add a re-encoded sibling right after each, see `add_converted_streams`).
+/// - Streams that convert get the codec, bitrate and channels combos, plus
+///   Stop converting to put the originals back to a stream copy. A converted
+///   sibling (`added`) has no copy state, since a copy would just duplicate its
+///   source; removing it is the way back.
+///
+/// A selection holding both shows both parts, each acting on its own streams.
 fn conversion_section(ui: &mut Ui, project: &mut Project, rows: &[usize], deferred: &mut Deferred) {
     let all_audio = rows.iter().all(|&i| project.streams[i].source.kind == Kind::Audio);
     if !all_audio && rows.len() == 1 {
@@ -480,20 +491,86 @@ fn conversion_section(ui: &mut Ui, project: &mut Project, rows: &[usize], deferr
         return;
     }
 
+    let (converting, copies): (Vec<usize>, Vec<usize>) =
+        rows.iter().copied().partition(|&i| project.streams[i].converted());
+    let mixed = !converting.is_empty() && !copies.is_empty();
     ui.add_enabled_ui(editable, |ui| {
-        let gap = 8.0;
-        let col = ((ui.available_width() - 2.0 * gap) / 3.0).floor();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for label in ["Codec", "Bitrate", "Channels"] {
-                ui.allocate_ui_with_layout(vec2(col, 16.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.set_min_size(vec2(col, 16.0));
-                    ui.label(RichText::new(label).color(theme::WEAK));
-                });
+        if !converting.is_empty() {
+            if mixed {
+                helper(ui, plural(converting.len(), "Converting:", "track"));
+                ui.add_space(4.0);
             }
-        });
-        ui.add_space(4.0);
-        let mut streams = pick(&mut project.streams, &rows);
+            conversion_settings(ui, project, &converting);
+        }
+        if !copies.is_empty() {
+            if mixed {
+                ui.add_space(10.0);
+                helper(ui, plural(copies.len(), "Copied as is:", "track"));
+                ui.add_space(4.0);
+            }
+            conversion_actions(ui, project, &copies, deferred);
+        }
+    });
+}
+
+/// "`lead` N track(s)", for the mixed-selection subheadings.
+fn plural(n: usize, lead: &str, noun: &str) -> String {
+    format!("{lead} {n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
+/// The two ways to start converting `rows` (all stream copies), as a pair of
+/// equal-width buttons: in place, or as an added sibling of each.
+fn conversion_actions(ui: &mut Ui, project: &mut Project, rows: &[usize], deferred: &mut Deferred) {
+    let gap = 8.0;
+    let width = ((ui.available_width() - gap) / 2.0).floor();
+    let many = rows.len() > 1;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let button = |glyph, text| widgets::button(RichText::new(widgets::with_icon(glyph, text)).size(12.0));
+        let in_place = ui
+            .add_sized(vec2(width, 28.0), button(icon::ARROWS_CLOCKWISE, "Convert in place"))
+            .on_hover_text(if many {
+                "Re-encode these tracks instead of copying them"
+            } else {
+                "Re-encode this track instead of copying it"
+            });
+        if in_place.clicked() {
+            for s in pick(&mut project.streams, rows) {
+                s.encode = Encode::default_audio();
+            }
+        }
+        let label = if many { "Add converted copies" } else { "Add converted copy" };
+        let add = ui
+            .add_sized(vec2(width, 28.0), button(icon::PLUS, label))
+            .on_hover_text(if many {
+                "Keep these tracks and add a re-encoded track after each"
+            } else {
+                "Keep this track and add a re-encoded track after it"
+            });
+        if add.clicked() {
+            deferred.add_converted = Some(rows.to_vec());
+        }
+    });
+}
+
+/// Codec, bitrate and channels combos over `rows` (all converting) in a
+/// three-column grid, then Stop converting for the ones that can go back to a
+/// stream copy.
+fn conversion_settings(ui: &mut Ui, project: &mut Project, rows: &[usize]) {
+    let gap = 8.0;
+    let col = ((ui.available_width() - 2.0 * gap) / 3.0).floor();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for label in ["Codec", "Bitrate", "Channels"] {
+            ui.allocate_ui_with_layout(vec2(col, 16.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_size(vec2(col, 16.0));
+                ui.label(RichText::new(label).color(theme::WEAK));
+            });
+        }
+    });
+    ui.add_space(4.0);
+    {
+        let mut streams = pick(&mut project.streams, rows);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             field_combo(ui, |ui| {
@@ -502,49 +579,43 @@ fn conversion_section(ui: &mut Ui, project: &mut Project, rows: &[usize], deferr
                 channels_combo(ui, &mut streams, col);
             });
         });
-        ui.add_space(8.0);
-        helper(ui, "copy = keep the stream as is. Pick a codec to re-encode.");
+    }
 
-        // Converting in place drops the original codec; this keeps it and adds
-        // a re-encoded sibling that can be ordered and tagged on its own.
-        let copies: Vec<usize> = rows
-            .iter()
-            .copied()
-            .filter(|&i| matches!(project.streams[i].encode, Encode::Copy))
-            .collect();
-        if !copies.is_empty() {
-            ui.add_space(6.0);
-            let label = if copies.len() == 1 {
-                "Keep the original, add a converted copy"
-            } else {
-                "Keep the originals, add converted copies"
-            };
-            if ui
-                .add(widgets::button(RichText::new(widgets::with_icon(icon::PLUS, label)).size(12.0)))
-                .on_hover_text("Adds a re-encoded stream right after each original")
-                .clicked()
-            {
-                deferred.add_converted = Some(copies);
-            }
+    // Converted siblings have no copy state to go back to; see `conversion_section`.
+    let revertible: Vec<usize> = rows.iter().copied().filter(|&i| !project.streams[i].added).collect();
+    ui.add_space(8.0);
+    if revertible.is_empty() {
+        helper(ui, if rows.len() == 1 {
+            "Remove this converted copy to undo it."
+        } else {
+            "Remove these converted copies to undo them."
+        });
+        return;
+    }
+    let stop = ui
+        .add(widgets::button(
+            RichText::new(widgets::with_icon(icon::ARROW_COUNTER_CLOCKWISE, "Stop converting")).size(12.0),
+        ))
+        .on_hover_text("Copy the original audio as is again");
+    if stop.clicked() {
+        for s in pick(&mut project.streams, &revertible) {
+            s.encode = Encode::Copy;
         }
-    });
+    }
 }
 
-/// The codec combo over `streams`: `copy`, a codec, or `mixed`. A pick switches
-/// all of them. `copy` isn't offered for a converted sibling (an `added` stream
-/// on the main input), which would just duplicate its source; delete it instead.
+/// The codec combo over `streams` (all converting): a codec, or `mixed`. A pick
+/// switches all of them, keeping each one's bitrate and channels.
 fn convert_combo(ui: &mut Ui, streams: &mut [&mut OutStream], width: f32) {
     let current = common(streams.iter().map(|s| match &s.encode {
         Encode::Copy => "copy".to_string(),
         Encode::Audio { codec, .. } => codec.clone(),
     }));
-    let can_copy = !streams.iter().any(|s| s.added && s.source.input == 0);
     egui::ComboBox::from_id_salt("convert_to")
         .selected_text(current.as_deref().unwrap_or("mixed"))
         .width(width)
         .show_ui(ui, |ui| {
-            let options = can_copy.then_some("copy").into_iter().chain(CODECS);
-            for opt in options {
+            for opt in CODECS {
                 if widgets::option_row(ui, opt, current.as_deref() == Some(opt)).clicked() {
                     for s in streams.iter_mut() {
                         set_codec(s, opt);
@@ -664,13 +735,9 @@ fn short_layout(audio: &crate::model::AudioFormat) -> Option<String> {
     }
 }
 
-/// Switch a stream's encode to `codec` ("copy" reverts to stream-copy),
-/// preserving any bitrate/channels already chosen.
+/// Switch a converting stream's codec to `codec`, keeping its bitrate and
+/// channels (a stream copy gets the default AAC settings' bitrate).
 fn set_codec(stream: &mut OutStream, codec: &str) {
-    if codec == "copy" {
-        stream.encode = Encode::Copy;
-        return;
-    }
     let (bitrate, channels) = match &stream.encode {
         Encode::Audio { bitrate, channels, .. } => (bitrate.clone(), *channels),
         Encode::Copy => (Bitrate::Fixed(192), None),
