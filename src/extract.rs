@@ -26,7 +26,7 @@ impl Project {
 
         // One input, one stream: the source keeps its absolute index (same file)
         // but now refers to input 0 of this fresh project.
-        let stream = OutStream::new(
+        let mut stream = OutStream::new(
             Source {
                 input: 0,
                 index: s.source.index,
@@ -38,6 +38,9 @@ impl Project {
             s.meta.clone(),
             Encode::Copy, // extraction never re-encodes
         );
+        // Keep the probed baseline, so a tag cleared in the editor is still
+        // emitted as a clear instead of the source's value copying through.
+        stream.orig_meta = s.orig_meta.clone();
 
         // A fresh single-stream project: the offset resets to 0 (nothing to sync
         // against once the stream stands alone).
@@ -185,5 +188,17 @@ mod tests {
         assert!(x.output.to_string_lossy().ends_with("movie.rus.mka"));
         // .mka is a real container, so tags come back.
         assert!(x.to_args().join(" ").contains("-disposition"));
+    }
+
+    /// A title cleared in the editor must stay cleared in a tag-carrying extract:
+    /// the extract keeps the probed baseline, so it emits `title=` rather than
+    /// letting the source's title copy through.
+    #[test]
+    fn extract_keeps_a_cleared_title_cleared() {
+        let mut s = stream(0, 1, Kind::Audio, "cook", Some("rus"));
+        s.orig_meta.title = Some("Surround".into()); // as probed
+        let p = project(vec![s]); // meta.title stays None: cleared
+        let joined = p.extract(0).unwrap().to_args().join(" ");
+        assert!(joined.contains("-metadata:s:a:0 title="), "{joined}");
     }
 }

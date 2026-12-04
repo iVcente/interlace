@@ -440,6 +440,13 @@ impl InterlaceApp {
             meta.forced = false;
             let mut converted = OutStream::new(orig.source.clone(), meta, Encode::default_audio());
             converted.added = true; // synthetic — deleted outright, not soft-removed
+            // The copy reads the same source stream, so its tag baseline is what
+            // that stream really carries, not the original's edited tags: a title
+            // cleared on the original must still emit `title=` for the copy, or the
+            // source's title passes straight through. Flags keep the copy's own
+            // seed so it isn't badged for not being default.
+            converted.orig_meta.language = orig.orig_meta.language.clone();
+            converted.orig_meta.title = orig.orig_meta.title.clone();
             p.streams.insert(i + 1, converted);
         }
         // The k-th original (ascending) ends up shifted by the k siblings inserted
@@ -1526,6 +1533,26 @@ mod tests {
             .map(|w| w[1].clone())
             .collect();
         assert_eq!(maps.iter().filter(|m| *m == "0:1").count(), 2);
+    }
+
+    /// Clearing the original's title before adding a converted copy must clear it
+    /// on the copy too. The copy reads the same source stream, so without an
+    /// explicit `title=` the source's title copies through (the Scary Movie 2
+    /// "Surround" report).
+    #[test]
+    fn converted_copy_of_a_cleared_title_clears_it_too() {
+        let mut app = app_with_demo();
+        {
+            let s = &mut app.project.as_mut().unwrap().streams[1];
+            s.orig_meta.title = Some("Surround".into()); // as probed
+            s.meta.title = None; // cleared in the inspector
+        }
+        app.add_converted_streams(&[1]);
+        let p = app.project.as_ref().unwrap();
+        assert_eq!(p.streams[2].meta.title, None);
+        let joined = p.to_args().join(" ");
+        assert!(joined.contains("-metadata:s:a:0 title="), "{joined}");
+        assert!(joined.contains("-metadata:s:a:1 title="), "{joined}");
     }
 
     /// An embedded track is a second input plus one `added` stream referencing it.
