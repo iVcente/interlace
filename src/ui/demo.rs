@@ -56,12 +56,12 @@ const APP_RADIUS: f32 = 14.0;
 struct SharedRenderer(Rc<RefCell<WgpuTestRenderer>>);
 
 impl TestRenderer for SharedRenderer {
-    /// @see more info in egui_kittest's `TestRenderer`.
+    /// See [`egui_kittest::TestRenderer::handle_delta`].
     fn handle_delta(&mut self, delta: &egui::TexturesDelta) {
         self.0.borrow_mut().handle_delta(delta);
     }
 
-    /// @see more info in egui_kittest's `TestRenderer`.
+    /// See [`egui_kittest::TestRenderer::render`].
     fn render(&mut self, ctx: &egui::Context, output: &egui::FullOutput) -> Result<image::RgbaImage, String> {
         self.0.borrow_mut().render(ctx, output)
     }

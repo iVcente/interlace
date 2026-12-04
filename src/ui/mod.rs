@@ -1046,7 +1046,7 @@ impl Drop for InterlaceApp {
 }
 
 impl eframe::App for InterlaceApp {
-    /// @see more info in eframe's `App::ui`.
+    /// See [`eframe::App::ui`].
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.render(ui);
         // Here rather than in `render`: it needs the window, which tests lack.
@@ -1054,7 +1054,7 @@ impl eframe::App for InterlaceApp {
         self.taskbar.update(frame, &self.run_state, focused);
     }
 
-    /// @see more info in eframe's `App::save`.
+    /// See [`eframe::App::save`].
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         settings::Settings::of(self).store(storage);
     }

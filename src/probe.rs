@@ -229,10 +229,9 @@ fn map_probe_streams(streams: &[RawStream], input: usize) -> Vec<OutStream> {
     out
 }
 
-/// The sample rate and channels of an audio stream. ffprobe reports "0" or
-/// leaves fields out when a codec doesn't declare them, so those read as `None`.
-/// @param rs The probed audio stream.
-/// @return Whatever of its format ffprobe knew.
+/// The sample rate and channels of the audio stream `rs`, as far as ffprobe
+/// knew them. ffprobe reports "0" or leaves fields out when a codec doesn't
+/// declare them, so those read as `None`.
 fn audio_format(rs: &RawStream) -> AudioFormat {
     AudioFormat {
         sample_rate_hz: rs.sample_rate.as_deref().and_then(|s| s.parse().ok()).filter(|&hz| hz > 0),

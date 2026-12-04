@@ -88,22 +88,22 @@ mod tests {
     struct MemStorage(HashMap<String, String>);
 
     impl eframe::Storage for MemStorage {
-        /// @see more info in eframe's `Storage::get_string`.
+        /// See [`eframe::Storage::get_string`].
         fn get_string(&self, key: &str) -> Option<String> {
             self.0.get(key).cloned()
         }
 
-        /// @see more info in eframe's `Storage::set_string`.
+        /// See [`eframe::Storage::set_string`].
         fn set_string(&mut self, key: &str, value: String) {
             self.0.insert(key.into(), value);
         }
 
-        /// @see more info in eframe's `Storage::remove_string`.
+        /// See [`eframe::Storage::remove_string`].
         fn remove_string(&mut self, key: &str) {
             self.0.remove(key);
         }
 
-        /// @see more info in eframe's `Storage::flush`.
+        /// See [`eframe::Storage::flush`].
         fn flush(&mut self) {}
     }
 
