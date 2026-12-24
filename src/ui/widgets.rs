@@ -353,23 +353,57 @@ pub(super) fn status_line(ui: &mut egui::Ui, glyph: &str, text: &str, color: Col
 }
 
 /// A wrapping message with a leading icon, capped at `max_rows` rows (the rest
-/// is cut with an ellipsis), for hints and the ffmpeg banner.
+/// is cut with an ellipsis), for the error line.
 pub(super) fn wrapped_with_icon(ui: &mut egui::Ui, glyph: &str, icon_color: Color32, text: &str, color: Color32, size: f32, max_rows: usize) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.label(RichText::new(glyph).size(size + 1.0).color(icon_color));
-        let mut job = egui::text::LayoutJob::single_section(
-            text.to_string(),
-            egui::TextFormat::simple(egui::FontId::proportional(size), color),
-        );
-        job.wrap = egui::text::TextWrapping {
-            max_width: ui.available_width(),
-            max_rows,
-            break_anywhere: false,
-            overflow_character: Some('…'),
-        };
-        ui.add(egui::Label::new(job));
+        let galley = wrapped_galley(ui, text, color, size, ui.available_width(), max_rows);
+        ui.add(egui::Label::new(galley));
     });
+}
+
+/// `text` laid out to at most `max_rows` rows of `max_width`. Labels must be given
+/// this finished galley, not the layout job: in a horizontal row a `Label`
+/// replaces a job's wrapping with none, and the text runs under its neighbors.
+fn wrapped_galley(ui: &egui::Ui, text: &str, color: Color32, size: f32, max_width: f32, max_rows: usize) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat::simple(egui::FontId::proportional(size), color),
+    );
+    job.wrap = egui::text::TextWrapping { max_width, max_rows, break_anywhere: false, overflow_character: Some('…') };
+    ui.painter().layout_job(job)
+}
+
+/// A banner's row: an error message of up to two lines on the left and a button
+/// on the right, centered on each other. Returns whether the button was clicked.
+///
+/// Placed by hand because egui's centered rows only center on the height known
+/// when a widget is added, which for the button is before the text has wrapped.
+pub(super) fn error_row(ui: &mut egui::Ui, text: &str, button_text: &str) -> bool {
+    const GAP: f32 = 12.0;
+    const ICON: f32 = 20.0;
+    let label = ui
+        .painter()
+        .layout_no_wrap(button_text.to_string(), egui::TextStyle::Button.resolve(ui.style()), theme::TEXT);
+    let button_size = vec2(label.size().x + 2.0 * ui.spacing().button_padding.x, ui.spacing().interact_size.y);
+    let width = ui.available_width();
+    let message = wrapped_galley(ui, text, theme::ERROR_TEXT, 13.0, width - ICON - GAP - button_size.x, 2);
+    let height = message.size().y.max(button_size.y);
+    let (row, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+
+    let left = egui::pos2(row.left() + ICON, row.center().y - message.size().y / 2.0);
+    let first_line = left.y + message.rows.first().map_or(message.size().y, |r| r.height()) / 2.0;
+    ui.painter().text(
+        egui::pos2(row.left(), first_line),
+        egui::Align2::LEFT_CENTER,
+        icon::X_CIRCLE,
+        egui::FontId::proportional(14.0),
+        theme::ERROR,
+    );
+    ui.put(egui::Rect::from_min_size(left, message.size()), egui::Label::new(message));
+    let at = egui::Rect::from_min_size(egui::pos2(row.right() - button_size.x, row.center().y - button_size.y / 2.0), button_size);
+    ui.put(at, button(button_text)).clicked()
 }
 
 /// A dropdown row painted at a fixed size, like the length switch's segments: an

@@ -905,16 +905,7 @@ impl InterlaceApp {
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        open = ui
-                            .add(widgets::button(widgets::with_icon(icon::GEAR_SIX, "Open settings")))
-                            .clicked();
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            widgets::wrapped_with_icon(ui, icon::X_CIRCLE, theme::ERROR, &text, theme::ERROR_TEXT, 13.0, 2);
-                        });
-                    });
-                });
+                open = widgets::error_row(ui, &text, &widgets::with_icon(icon::GEAR_SIX, "Open settings"));
             });
         if open {
             self.show_settings = true;
@@ -1642,6 +1633,52 @@ mod tests {
         }
         let ctx = test_ctx();
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.render(ui));
+    }
+
+    /// The missing-ffmpeg message stays clear of Open settings, centered with it
+    /// and inside the card, whether it takes one line or two.
+    #[test]
+    fn missing_banner_text_stays_clear_of_its_button() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+
+        for width in (880..=1600).step_by(8) {
+            let mut app = InterlaceApp::empty();
+            app.ffmpeg_status = Err("not found (`ffmpeg`): program not found".into());
+            let mut harness = Harness::builder().with_size(egui::vec2(width as f32, 650.0)).with_max_steps(1).build_ui_state(
+                |ui, (app, ready): &mut (InterlaceApp, bool)| {
+                    if *ready {
+                        app.render(ui);
+                    } else {
+                        theme::install(ui.ctx(), false);
+                        *ready = true;
+                    }
+                },
+                (app, false),
+            );
+            harness.step();
+            harness.step();
+            let button = harness.query_all_by(|n| n.label().is_some_and(|l| l.contains("Open settings"))).next().unwrap().rect();
+            let text = harness
+                .query_all_by(|n| n.value().is_some_and(|v| v.starts_with("ffmpeg not found")))
+                .map(|n| n.rect())
+                .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+                .unwrap();
+            assert!(text.max.x + 8.0 <= button.min.x, "{width}: text {text:?} runs into {button:?}");
+            assert!((text.center().y - button.center().y).abs() <= 1.0, "{width}: text {text:?} isn't level with {button:?}");
+        }
+    }
+
+    /// Windows in light mode makes egui pick its light style, which `theme::install`
+    /// never touched: buttons then drew near-black text on their dark fill.
+    #[test]
+    fn a_light_system_theme_changes_nothing() {
+        let ctx = test_ctx();
+        let light = egui::RawInput { system_theme: Some(egui::Theme::Light), ..Default::default() };
+        let _ = ctx.run_ui(light, |ui| {
+            assert_eq!(ui.visuals().widgets.inactive.fg_stroke.color, theme::TEXT);
+            assert_eq!(ui.visuals().window_fill, theme::PANEL);
+        });
     }
 
     #[test]

@@ -96,6 +96,9 @@ pub(crate) fn tint(color: Color32, alpha: u8) -> Color32 {
 /// Arabic / Thai fonts; tests pass `false` to stay fast and machine-independent.
 pub(crate) fn install(ctx: &egui::Context, system_fallbacks: bool) {
     ctx.set_fonts(fonts(system_fallbacks));
+    // Midnight is the only look, so don't follow Windows into light mode, which
+    // would swap in egui's light style and its dark button text.
+    ctx.set_theme(egui::Theme::Dark);
     ctx.global_style_mut(style);
 }
 
