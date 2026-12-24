@@ -61,6 +61,24 @@ subtitle bound for an MP4) with a suggestion. While it runs you get progress,
 elapsed time and speed, and a Cancel button; if ffmpeg fails, **View log** shows
 its full error output.
 
+## Install
+
+1. Download `interlace-<version>-setup.exe` from the
+   [latest release](https://github.com/iVcente/interlace/releases/latest) and run
+   it. It needs no administrator. Windows may warn about an unknown publisher,
+   because the installer isn't signed.
+2. Install ffmpeg if you don't have it (see [Requirements](#requirements)).
+
+**Updates are one click.** An installed interlace looks for a new release when it
+opens, or when you press **Check for updates** in Settings. It downloads the
+installer, compares it with the checksum GitHub publishes, and shows a banner.
+**Restart to update** swaps the program and reopens your video; edits aren't
+saved, so the banner says when you'd lose some. If the new version doesn't start,
+the old one is put back. A copy you built yourself never updates or looks for updates.
+
+**Uninstalling** (from Windows' installed apps) removes the program and its
+settings.
+
 ## Requirements
 
 interlace calls `ffmpeg` and `ffprobe` -- it does **not** bundle them.
@@ -81,8 +99,8 @@ position and panel sizes between sessions, in `%APPDATA%\interlace\data\app.ron`
 
 ## Usage
 
-1. Launch `interlace.exe`, or run `interlace <file>`, or drop a video on the
-   window (or use **Add file…**).
+1. Open interlace from the Start menu, or run `interlace.exe <file>`, and drop a
+   video on the window (or use **Add file…**).
 2. Insert extra tracks with **+ Audio** / **+ Subtitle**, or drop them in.
 3. Edit: drag rows to reorder, click a row to edit it in the inspector on the
    right, use **Remove** / **Extract to file…** at its bottom.
@@ -103,6 +121,7 @@ The logic core is also scriptable:
 ```
 interlace <file> --print            # print the ffmpeg command and exit
 interlace <file> --run [--out P]    # run it, streaming progress, and exit
+interlace --version                 # print the version and exit
 ```
 
 ## Building from source
@@ -112,11 +131,22 @@ Requires a recent Rust toolchain (edition 2024).
 ```
 cargo run                    # launch the GUI
 cargo test                   # run the test suite
-scripts\package.ps1          # build a release .zip in dist\
+scripts\package.ps1          # build the installer in dist\ (needs Inno Setup 6)
 ```
+
+## Release
+
+1. Raise the version in `Cargo.toml` and commit it.
+2. Run `scripts\package.ps1`. It needs [Inno Setup 6](https://jrsoftware.org/isinfo.php)
+   (`winget install JRSoftware.InnoSetup`) and builds
+   `dist\interlace-<version>-setup.exe`.
+3. Create a GitHub release with the tag `v<version>` and attach the installer
+   under exactly that name. Updates use it too.
 
 ## Notes
 
+- Releases aren't signed. The checksum shows that a download is intact, but
+  whoever controls the GitHub account decides what an update contains.
 - Windows-first; the code is portable but only packaged/tested on Windows so far.
 - Bundled fonts: Ubuntu (Ubuntu Font Licence, see `assets/fonts/UFL.txt`) and
   Phosphor icons (MIT, via `egui-phosphor`). Subtitle text in other scripts uses

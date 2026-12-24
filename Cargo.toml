@@ -15,13 +15,16 @@ egui-phosphor = "0.13"
 rfd = "0.17.2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
+# Checks a downloaded update against the checksum GitHub publishes (`update.rs`).
+sha2 = "0.11"
 # The window's native handle, which eframe's `Frame` hands out; the taskbar
 # progress (`ui/taskbar.rs`) needs it. Already in the tree through winit.
 raw-window-handle = "0.6"
 
-# Taskbar progress (`ui/taskbar.rs`) talks to the shell's `ITaskbarList3`.
+# Taskbar progress (`ui/taskbar.rs`) talks to the shell's `ITaskbarList3`; the
+# threading and security parts are for the mutex the installer looks for (`update.rs`).
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_Shell"] }
 
 # Embeds the app icon and version metadata into the .exe on Windows.
 [build-dependencies]

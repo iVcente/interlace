@@ -7,6 +7,10 @@
 //!   interlace <file> --print       print the ffmpeg command and exit (no UI)
 //!   interlace <file> --run [--out] run it, streaming progress, and exit (no UI)
 //!   ... --run --strict-interleave  same, with ffmpeg's -max_interleave_delta 0
+//!   interlace --version            print the version and exit (no UI)
+//!
+//! An update (`update.rs`) starts the new version with a hidden
+//! `--opened <sign>` in front, and waits for it to create that file.
 //!
 //! A `--run` that needs it is checked afterwards (`check.rs`); a bad check
 //! prints what was found and exits with code 2, the file kept.
@@ -22,6 +26,7 @@ mod probe;
 mod run;
 mod subs;
 mod ui;
+mod update;
 mod validate;
 
 use model::Project;
@@ -30,7 +35,13 @@ use std::io::Write;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.iter().any(|a| a == "--version") {
+        println!("interlace {}", update::Version::own());
+        return Ok(());
+    }
+    // Taken out first, or the sign would be opened as the media file.
+    let opened = (argv.len() >= 2 && argv[0] == "--opened").then(|| PathBuf::from(argv.drain(..2).nth(1).unwrap()));
 
     // CLI escape hatch: keep the milestone 1–2 behavior for scripting/testing.
     if argv.iter().any(|a| a == "--print" || a == "--run") {
@@ -39,6 +50,11 @@ fn main() -> eframe::Result {
 
     // GUI: optionally preload the first non-flag argument as a file.
     let initial = argv.iter().find(|a| !a.starts_with("--")).map(PathBuf::from);
+
+    let installation = update::Installation::find();
+    if installation.is_some() {
+        update::announce_to_installer();
+    }
 
     // The layout is designed at 1000×650 (and widens from 1400 px). Below the
     // minimum, the table's flexible column and the inspector run out of room.
@@ -65,6 +81,12 @@ fn main() -> eframe::Result {
             let mut app = ui::InterlaceApp::new(cc);
             if let Some(path) = initial {
                 app.load_file(path);
+            }
+            if let Some(installation) = installation {
+                app.enable_updates(&cc.egui_ctx, installation, opened.is_some());
+            }
+            if let Some(sign) = opened {
+                std::fs::write(sign, "")?; // the window works, so the old version can go
             }
             Ok(Box::new(app))
         }),

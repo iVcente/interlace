@@ -33,6 +33,9 @@
 //!
 //! A selected audio or subtitle track can also be opened in mpv (`tune`), whose
 //! delay then stays in step with the track's SYNC OFFSET both ways.
+//!
+//! An installed copy looks for a new version at startup and offers it in a
+//! banner under the sources card (`update`).
 
 mod command;
 mod cues;
@@ -49,6 +52,7 @@ mod table;
 mod taskbar;
 mod tune;
 mod undo;
+mod update;
 pub(crate) mod theme;
 mod widgets;
 
@@ -248,6 +252,11 @@ pub struct InterlaceApp {
     window_title: String,
     /// The run's progress on the taskbar button (Windows).
     taskbar: taskbar::Taskbar,
+    /// The search for a new version and its installation.
+    pub(crate) updates: update::Updates,
+    /// Whether the last rendered frame had the update banner, as
+    /// `prev_show_command` for the command card.
+    prev_update_banner: bool,
 }
 
 /// The window title with no file open; `main.rs` starts the window with it.
@@ -306,6 +315,8 @@ impl InterlaceApp {
             loading: None,
             window_title: APP_TITLE.into(),
             taskbar: taskbar::Taskbar::default(),
+            updates: update::Updates::default(),
+            prev_update_banner: false,
         }
     }
 
@@ -522,6 +533,8 @@ impl InterlaceApp {
             Some("ffmpeg wasn't found; set its path in Settings")
         } else if self.run_state.is_running() {
             Some("Wait for the current job to finish")
+        } else if self.updates.is_restarting() {
+            Some("interlace is restarting to update")
         } else {
             None
         }
@@ -584,7 +597,7 @@ impl InterlaceApp {
 
     /// Start `project`, confirming first if its output already exists.
     fn begin_run(&mut self, project: Project) {
-        if self.run_state.is_running() {
+        if self.run_state.is_running() || self.updates.is_restarting() {
             return;
         }
         if project.output.exists() {
@@ -636,6 +649,8 @@ impl InterlaceApp {
             Some("Open a file first")
         } else if self.run_state.is_running() {
             Some("Wait for the run to finish")
+        } else if self.updates.is_restarting() {
+            Some("interlace is restarting to update")
         } else if self.command_edit.is_some() {
             Some("Preview follows the table, not the edited command. Reset the command first.")
         } else if crate::preview::parse_timestamp(&self.preview_start).is_none() {
@@ -750,6 +765,7 @@ impl InterlaceApp {
         load::poll(ui.ctx(), self);
         cues::poll(ui.ctx(), self);
         tune::poll(ui.ctx(), self);
+        update::poll(ui.ctx(), self);
         self.update_preview_picks();
         self.sync_title(ui.ctx());
 
@@ -797,6 +813,20 @@ impl InterlaceApp {
                 .show_separator_line(false)
                 .frame(gutter(g, g, g, 0))
                 .show(ui, |ui| self.missing_banner(ui));
+        }
+
+        // The banner comes and goes by itself, so it needs the same settling
+        // discard as the command card above.
+        let update_banner = self.updates.banner_shown();
+        if update_banner != self.prev_update_banner {
+            self.prev_update_banner = update_banner;
+            ui.ctx().request_discard("update banner toggled");
+        }
+        if update_banner {
+            egui::Panel::top("update_banner")
+                .show_separator_line(false)
+                .frame(gutter(g, g, g, 0))
+                .show(ui, |ui| update::banner(ui, self));
         }
 
         let runbar_top = egui::Panel::bottom("runbar")
@@ -963,7 +993,7 @@ impl InterlaceApp {
 
     /// The settings window: editable ffmpeg/ffprobe/mpv paths, their detected
     /// version (or error), install help for a missing one, and a button to
-    /// re-probe after editing or installing.
+    /// re-probe after editing or installing. Updates sit below them.
     fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
             return;
@@ -1016,6 +1046,8 @@ impl InterlaceApp {
                 recheck = ui
                     .add(widgets::button(widgets::with_icon(icon::ARROW_CLOCKWISE, "Re-check")))
                     .clicked();
+                ui.add_space(12.0);
+                update::settings_section(ui, self);
             });
         if recheck {
             self.recheck_binaries();
@@ -1043,6 +1075,7 @@ impl eframe::App for InterlaceApp {
         // Here rather than in `render`: it needs the window, which tests lack.
         let focused = ui.ctx().input(|i| i.focused);
         self.taskbar.update(frame, &self.run_state, focused);
+        self.start_restart(ui.ctx(), frame.storage_mut()); // likewise needs the storage
     }
 
     /// See [`eframe::App::save`].
